@@ -1,0 +1,2 @@
+#!/bin/bash
+exec python3 /tank/andr/andr-data/ops/release/release_kit.py new "$@"

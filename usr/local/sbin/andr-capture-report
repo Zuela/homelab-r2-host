@@ -1,0 +1,8 @@
+#!/bin/bash
+# andr-capture-report (andr-ops 0067): what Monday's weekly_signal_capture did. Read only (every session is read only).
+#   andr-capture-report [--run cap-xxxxxxxx]
+# Runs andr_data.capture_report in the live dagster image against the live andr and dagster databases, with the code
+# on main (/repo). Prints acts captured, Soundcharts requests against the cap, rows, shows pulled, fit acts with an
+# upcoming show, MusicBrainz, and problems.
+set -euo pipefail
+pct exec 221 -- bash -c "cd /repo/deploy && docker compose run --rm --no-deps -T dagster-daemon python -m andr_data.capture_report $* 2>&1 | grep -v '^ Container'"

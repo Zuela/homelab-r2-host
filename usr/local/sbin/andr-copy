@@ -1,0 +1,34 @@
+#!/bin/bash
+# andr-copy (andr-ops 0067, release kit): rebuild the throwaway copy in one command. Never touches the live database.
+#   andr-copy VERSION [--fresh] [--port 8116] [--repo /root/review-build/ad]
+# Stages the repo (working tree, so uncommitted work can be tried) into CT 221 /root/stage-0067/adVERSION, makes
+# runVERSION.sh (the dagster image against andr-review-pg), migrates the copy database andr_VERSION (restored from the
+# newest /backups dump first with --fresh, or when it does not exist), and runs the review app on 127.0.0.1:PORT with
+# stub sign-in. Prints the test command.
+set -euo pipefail
+V="${1:?usage: andr-copy VERSION [--fresh] [--port N] [--repo DIR]}"; shift
+[[ "$V" =~ ^[a-z0-9]+$ ]] || { echo "VERSION is letters and digits, like v19" >&2; exit 2; }
+FRESH=0; PORT=8116; REPO=/root/review-build/ad
+while [ $# -gt 0 ]; do case "$1" in --fresh) FRESH=1;; --port) PORT="$2"; shift;; --repo) REPO="$2"; shift;; *) echo "unknown $1" >&2; exit 2;; esac; shift; done
+ST=/root/stage-0067; DB="andr_$V"; APP="andr-review-app-$V"
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+tar czf "$TMP/ad.tgz" --exclude=.git --exclude=__pycache__ -C "$REPO" .
+pct push 221 "$TMP/ad.tgz" "$ST/ad$V.tgz"
+pct exec 221 -- bash -c "set -e; cd $ST; rm -rf ad$V; mkdir ad$V; tar xzf ad$V.tgz -C ad$V
+sed 's|/root/stage-0067/ad16:|/root/stage-0067/ad$V:|' run16.sh > run$V.sh
+sed 's/^PGDATABASE=.*/PGDATABASE=$DB/' review-app-v16.env > review-app-$V.env"
+have=$(pct exec 221 -- docker exec andr-review-pg psql -U postgres -At -c "select count(*) from pg_database where datname = '$DB'")
+if [ "$FRESH" = 1 ] || [ "$have" = 0 ]; then
+  B=$(pct exec 221 -- bash -c "ls -t /backups/andr-*.dump | head -1")
+  echo "restoring $DB from $B"
+  pct exec 221 -- bash -c "docker cp $B andr-review-pg:/tmp/andr-copy.dump && docker exec andr-review-pg psql -U postgres -q -c 'DROP DATABASE IF EXISTS $DB WITH (FORCE)' && docker exec andr-review-pg createdb -U postgres $DB && docker exec andr-review-pg pg_restore -U postgres -d $DB /tmp/andr-copy.dump 2>&1 | tail -1"
+fi
+pct exec 221 -- bash -c "cd $ST && bash run$V.sh python -m andr_data.migrate --db $DB 2>&1 | tail -1"
+busy=$(pct exec 221 -- bash -c "docker ps --format '{{.Names}} {{.Ports}}' | grep ':$PORT->' | grep -v '^$APP ' || true")
+[ -z "$busy" ] || { echo "port $PORT is used by: $busy (pick another with --port)" >&2; exit 3; }
+pct exec 221 -- bash -c "cd $ST; docker rm -f $APP >/dev/null 2>&1 || true
+docker build -q -t andr-review-app:$V ad$V/apps/review >/dev/null
+docker create --name $APP -p 127.0.0.1:$PORT:8080 --env-file review-app-$V.env andr-review-app:$V >/dev/null
+docker network connect andr-review-net $APP; docker start $APP >/dev/null; sleep 6
+echo \"app $APP on 127.0.0.1:$PORT: \$(curl -s http://127.0.0.1:$PORT/healthz)\""
+echo "tests: pct exec 221 -- bash -c 'cd $ST && bash run$V.sh pytest -q -p no:cacheprovider /opt/andr-data/tests'"

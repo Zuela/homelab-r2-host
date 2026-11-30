@@ -1,0 +1,40 @@
+#!/bin/bash
+# andr-dry-run (andr-ops 0067, release kit): dry run one release script end to end on a fresh throwaway copy.
+#   andr-dry-run live_NAME.sh [--after live_EARLIER.sh ...] [--pages "/ /asks ..."]
+# Restores the newest /backups dump into andr_dry (andr-review-pg), runs any earlier releases not live yet (--after,
+# in order), runs live_NAME.sh twice (the second run must change nothing), signs in to the dry app and checks every
+# page returns 200 or a redirect, checks its logs for errors, applies the undo SQL and checks the migration level goes
+# back, then prints the sha256 and the approve line for Dan. Never touches the live database or app.
+set -euo pipefail
+cd /root/review-build
+S="${1:?usage: andr-dry-run live_NAME.sh [--after live_X.sh] [--pages LIST]}"; shift
+[ -f "$S" ] || { echo "no $S here" >&2; exit 2; }
+AFTER=(); PAGES="/ /?view=prospects /asks /asks.csv /review /research /approvals /signals /uk /reach /talk"
+while [ $# -gt 0 ]; do case "$1" in --after) AFTER+=("$2"); shift;; --pages) PAGES="$2"; shift;; *) echo "unknown $1" >&2; exit 2;; esac; shift; done
+DB=andr_dry
+B=$(pct exec 221 -- bash -c "ls -t /backups/andr-*.dump | head -1")
+echo "1 fresh copy $DB from $B"
+pct exec 221 -- bash -c "docker cp $B andr-review-pg:/tmp/andr-dry.dump && docker exec andr-review-pg psql -U postgres -q -c 'DROP DATABASE IF EXISTS $DB WITH (FORCE)' && docker exec andr-review-pg createdb -U postgres $DB && docker exec andr-review-pg pg_restore -U postgres -d $DB /tmp/andr-dry.dump 2>&1 | tail -1"
+lvl0=$(pct exec 221 -- docker exec andr-review-pg psql -U postgres -d $DB -At -c "select max(filename) from meta.schema_migration")
+for a in "${AFTER[@]}"; do echo "2 earlier release $a"; DRY_RUN=1 DRY_DB=$DB bash "$a" | tail -1; done
+lvl1=$(pct exec 221 -- docker exec andr-review-pg psql -U postgres -d $DB -At -c "select max(filename) from meta.schema_migration")
+echo "3 $S"; DRY_RUN=1 DRY_DB=$DB bash "$S"
+echo "4 again (must change nothing)"; again=$(DRY_RUN=1 DRY_DB=$DB bash "$S" | grep '1 migration' || true); echo "$again"
+case "$again" in *"applied 0"*|"") ;; *) echo "FAILED: the second run applied something" >&2; exit 5;; esac
+echo "5 pages"
+bad=$(pct exec 221 -- bash -c "B=http://127.0.0.1:8094; J=\$(mktemp); curl -s -o /dev/null -c \$J -d email=daniel@andrmusic.co \$B/login; for u in $PAGES; do c=\$(curl -s -o /dev/null -w '%{http_code}' -b \$J \"\$B\$u\"); echo \"\$c \$u\" >&2; case \$c in 200|301|303) ;; *) echo \"\$c \$u\";; esac; done; docker logs andr-review-app-dry 2>&1 | grep -c Traceback | sed 's/^0\$//' | sed 's/^\(.\)/tracebacks: \1/'")
+[ -z "$bad" ] || { echo "FAILED pages: $bad" >&2; exit 6; }
+U="${S%.sh}_undo.sh"
+if [ -f "$U" ]; then
+  rb=$(grep -o '/ad/db/rollback/[0-9a-z_]*_down.sql' "$U" | head -1)
+  st=$(grep -o 'STAGE=/root/stage-0067/dry-[a-z0-9-]*' "$S" | cut -d= -f2)
+  echo "6 undo SQL $rb"
+  pct exec 221 -- bash -c "docker exec -i andr-review-pg psql -U postgres -d $DB -v ON_ERROR_STOP=1 -q < $st$rb"
+  lvl2=$(pct exec 221 -- docker exec andr-review-pg psql -U postgres -d $DB -At -c "select max(filename) from meta.schema_migration")
+  echo "   database back at $lvl2 (before this release: $lvl1)"
+  [ "$lvl2" = "$lvl1" ] || { echo "FAILED: undo left the database at $lvl2" >&2; exit 7; }
+fi
+pct exec 221 -- docker rm -f andr-review-app-dry >/dev/null 2>&1 || true
+echo "dry run passed (copy started at $lvl0)"
+sha256sum "$S" ${U:+$( [ -f "$U" ] && echo "$U")}
+echo "Dan, on r2:  andr-live-approve /root/review-build/$S"

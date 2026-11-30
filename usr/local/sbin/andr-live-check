@@ -1,0 +1,14 @@
+#!/bin/bash
+# andr-live-check (andr-ops 0067, release kit): read-only checks after a live run. Changes nothing.
+#   andr-live-check [MINUTES]   (log window, default 15)
+# App container and health, errors in its logs, live migration level, the last andr-live-run lines, doc drift.
+set -uo pipefail
+M="${1:-15}"
+echo "app:       $(pct exec 221 -- docker ps --filter name=andr-review-app-live --format '{{.Image}} {{.Status}}')"
+echo "health:    $(pct exec 221 -- curl -s http://192.168.4.68:8092/healthz) (signed out: $(pct exec 221 -- curl -s -o /dev/null -w '%{http_code}' http://192.168.4.68:8092/), 403 is Cloudflare Access)"
+e=$(pct exec 221 -- bash -c "docker logs --since ${M}m andr-review-app-live 2>&1 | grep -ciE 'traceback| 500 '")
+echo "errors:    $e in the last $M minutes"
+echo "database:  $(pct exec 221 -- docker exec andr-data-postgres-1 psql -U postgres -d andr -At -c 'select max(filename) from meta.schema_migration')"
+echo "last runs:"; grep -E 'START|END' /var/log/andr-live-run.log | tail -4 | sed 's/^/  /'
+echo "doc drift: $(/usr/local/sbin/lab-doc-drift 2>&1 | tail -1)"
+[ "$e" = 0 ]

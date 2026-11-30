@@ -1,0 +1,21 @@
+#!/bin/bash
+# andr-dagster-check (andr-ops 0067, release kit): read-only Dagster check. Changes nothing, restarts nothing.
+# Containers, runs in progress, every schedule with its state and next run, the last run of each scheduled job, the
+# commit of the code on disk, and the last nightly restore test.
+set -uo pipefail
+echo "containers:"; pct exec 221 -- docker ps --filter name=dagster --format '  {{.Names}} {{.Status}}'
+echo "in progress: $(pct exec 221 -- docker exec andr-data-postgres-1 psql -U postgres -d dagster -At -c "select count(*) from runs where status in ('STARTED','QUEUED','STARTING','CANCELING')")"
+echo "code on disk: $(git -C /tank/andr/andr-data log --oneline -1 main | cut -c1-70)"
+pct exec 221 -- docker exec andr-data-dagster-webserver-1 sh -c 'curl -s -X POST -H "Content-Type: application/json" localhost:3000/graphql -d "{\"query\":\"{ repositoriesOrError { ... on RepositoryConnection { nodes { schedules { name cronSchedule executionTimezone scheduleState { status } futureTicks(limit: 1) { results { timestamp } } } } } } }\"}"' \
+ | python3 -c '
+import sys, json, datetime as d
+print("schedules:")
+for r in json.load(sys.stdin)["data"]["repositoriesOrError"]["nodes"]:
+    for s in sorted(r["schedules"], key=lambda s: s["name"]):
+        t = s["futureTicks"]["results"]
+        nxt = d.datetime.fromtimestamp(t[0]["timestamp"], d.timezone.utc).strftime("%a %d %b %H:%M UTC") if t else "none"
+        name, st, cron, tz = s["name"], s["scheduleState"]["status"], s["cronSchedule"], s["executionTimezone"]
+        print("  %-40s %-8s %s %s  next %s" % (name, st, cron, tz, nxt))'
+echo "last run per job:"
+pct exec 221 -- docker exec andr-data-postgres-1 psql -U postgres -d dagster -At -F' ' -c "select distinct on (pipeline_name) pipeline_name, status, to_char(create_timestamp, 'Dy DD Mon HH24:MI') from runs order by pipeline_name, create_timestamp desc" | sed 's/^/  /'
+echo "restore test: $(pct exec 221 -- cat /backups/restore-test-latest.json 2>/dev/null | tr -d '\n ' )"

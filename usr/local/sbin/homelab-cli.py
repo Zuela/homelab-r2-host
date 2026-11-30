@@ -14,8 +14,7 @@ Routes
                                    }
 
 - WS   /ws/pct-exec-stream/{vmid}  query params:
-                                       unit=<systemd unit>   # journalctl -fu
-                                       OR cmd=[<argv tokens...>]  # arbitrary
+                                       unit=<systemd unit>   # journalctl -fu (only)
                                        lines=<int, default 200>
                                        idletimeout_s=<int, default 600>
                                      streams JSON frames:
@@ -39,9 +38,10 @@ Every accepted request appends one JSON object to /var/log/homelab-cli.jsonl.
 
 Constraints
 -----------
-* Bind to the explicit HOME_LAB_HOSTS list; never 0.0.0.0.
+* Bind to the explicit HOMELAB_CLI_BIND_HOSTS list; never 0.0.0.0.
 * Tokio-style single-reactor aiohttp; runs as root via systemd.
-* Allowlist for both commands and paths.
+* Exact argv templates only (MIG-015, 2026-11-30); commands run without a shell.
+  Rejected calls are audited with result "rejected".
 """
 from __future__ import annotations
 
@@ -52,6 +52,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import shlex
 import signal
 import socket
@@ -70,58 +71,29 @@ LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
 # Defaults overridable via env.
 SECRET_PATH = Path(os.environ.get("HOMELAB_CLI_SECRET_PATH", "/root/.creds/homelab-cli-secret"))
 TS_WINDOW_S = int(os.environ.get("HOMELAB_CLI_TS_WINDOW_S", "60"))
-BIND_HOSTS = [h.strip() for h in os.environ.get("HOMELAB_CLI_BIND_HOSTS", "192.168.5.11,100.91.126.26").split(",") if h.strip()]
+BIND_HOSTS = [h.strip() for h in os.environ.get("HOMELAB_CLI_BIND_HOSTS", "192.168.5.11").split(",") if h.strip()]
 
-# Allowlist. Each entry is (argv_prefix, args_allowlist_or_None, allowed_unit_names_or_None).
-# args_allowlist_or_None: None means any args; otherwise a set of allowed tokens.
-# Entries whose value is True are command names with no per-arg restriction.
-# Entries whose value is set() have per-arg restrictions (allowlist tokens).
-# Allowlist is the set of command basenames. CVE-style subcommands like
-# `pct destroy` are caught in ARG_DENY below. Browsing commands like ls,
-# cat, systemctl status, journalctl (one-shot OR follow) are all permitted.
-PCT_EXEC_ALLOWED = {
-    "ls", "cat", "head", "tail", "grep", "stat",
-    "systemctl", "journalctl",
-    "ps", "free", "df", "uptime", "whoami", "id",
-    "find", "xargs", "wc",
-    "pct", "pgrep", "pkill", "systemd-run",
-    "git",
-    "echo", "test", "true", "false", "cat",
-}
+# MIG-015 (2026-11-30, Dan approved): exact argv templates for the command shapes
+# callers actually use (homelab-cli.jsonl audit, last 2,000 lines). Anything else is
+# rejected and audited. Commands are exec'd as argv, never through a shell.
+UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]{0,63}$")
+INBOUND = "/var/log/mcp-bridge/inbound.jsonl"
+VMID_MIN, VMID_MAX = 200, 299
+MAX_LINES = 500
 
-# Argument deny-list, prefix-matched against any token in argv.
-# Block patterns we never want an automated agent to send, even with
-# otherwise-permitted commands.
-ARG_DENY = [
-    "--delete",       "rm", "--remove", "--hard",
-    "--no-preserve",
-    "reset", "--force",
-    "destroy", "purge",
-    "mkfs.", "fdisk", "mkfs", "parted",
-    "dd",
-    ">",
-]
-
-# Subsystem-level bans: only fire when the leading argv[0] matches.
-SUBCMD_DENY = {
-    "pct": {"destroy", "reset", "rollback", "suspend", "resume",
-            "shutdown", "reboot", "migrate", "clone"},
-    "systemctl": {"disable", "mask", "kill", "stop", "startmask", "disable"},
-    "git": {"push", "reset", "clean", "filter-branch"},
-}
-
-# Flag-level pins: drill into `cmd sub args...` and reject subcommands
-# with explicit verb restrictions.
-PREFIX_BAN = [
-    ("rm", "-rf"),                       # never recursive forced removal of roots
-]  # currently unused beyond sub-command deny-list
-
-PATH_ALLOWED_PREFIXES = [
-    "/etc/pve/",
-    "/tmp/homelab-infra/",
-    "/var/log/",
-    "/opt/",
-]
+def _match_template(vmid: int, argv) -> tuple[bool, str]:
+    if not isinstance(argv, list) or not argv or not all(isinstance(t, str) for t in argv):
+        return False, "cmd must be a non-empty list of strings"
+    if not (VMID_MIN <= vmid <= VMID_MAX):
+        return False, f"vmid outside {VMID_MIN}-{VMID_MAX}"
+    if vmid == 216 and argv == ["wc", "-l", INBOUND]:
+        return True, "ok"
+    if (vmid == 216 and len(argv) == 4 and argv[:2] == ["tail", "-n"]
+            and argv[2].isdigit() and 1 <= int(argv[2]) <= MAX_LINES and argv[3] == INBOUND):
+        return True, "ok"
+    if len(argv) == 3 and argv[:2] == ["systemctl", "is-active"] and UNIT_RE.match(argv[2]):
+        return True, "ok"
+    return False, "cmd does not match an allowed template"
 
 MAX_FRAME_BYTES = 64 * 1024
 DEFAULT_TIMEOUT_S = 5
@@ -159,24 +131,6 @@ def _verify(verb: str, path: str, query: dict[str, str], body: bytes, signature:
     expected = hmac.new(secret, msg, hashlib.sha256).hexdigest()
     provided = signature.split("=", 1)[1] if signature.startswith("sha256=") else signature
     return hmac.compare_digest(expected, provided), ("ok" if provided == expected else "hmac mismatch")
-
-def _check_allowlist(argv: list[str]) -> tuple[bool, str]:
-    if not argv:
-        return False, "empty cmd"
-    cmd = argv[0]
-    if cmd not in PCT_EXEC_ALLOWED:
-        return False, f"cmd '{cmd}' not allowlisted"
-    # Sub-command bans (e.g., pct destroy, git reset --hard).
-    if cmd in SUBCMD_DENY and len(argv) >= 2 and argv[1] in SUBCMD_DENY[cmd]:
-        return False, f"sub '{argv[1]}' denied for cmd '{cmd}'"
-    # Generic token deny-list (e.g., any 'rm' or '>' redirect anywhere).
-    for token in argv[1:]:
-        if token in ARG_DENY:
-            return False, f"token '{token}' is denied"
-        # `> /dev/sda` style damage: deny '>' if next token is not /dev/null
-        if token == ">" and cmd not in {"echo", "test", "true", "false"}:
-            return False, "shell redirect '>' denied outside safe-builtins"
-    return True, "ok"
 
 def _resolve_ips(raw_hosts: list[str]) -> list[str]:
     resolved = []
@@ -255,21 +209,24 @@ async def post_pct_exec(request: web.Request) -> web.Response:
         data = json.loads(body.decode("utf-8"))
     except Exception:
         return web.json_response({"ok": False, "reason": "bad json"}, status=400)
-    vmid = data.get("vmid")
-    cmd = data.get("cmd") or []
-    timeout_s = int(data.get("timeout_s") or DEFAULT_TIMEOUT_S)
-    if not isinstance(vmid, int) or vmid <= 0:
+    vmid = data.get("vmid") if isinstance(data, dict) else None
+    cmd = data.get("cmd") if isinstance(data, dict) else None
+    try:
+        timeout_s = int(data.get("timeout_s") or DEFAULT_TIMEOUT_S)
+    except (TypeError, ValueError):
+        timeout_s = DEFAULT_TIMEOUT_S
+    if not isinstance(vmid, int) or isinstance(vmid, bool) or vmid <= 0:
+        _audit({"conn_id": "http", "vmid": vmid, "cmd": cmd, "result": "rejected", "reason": "vmid required (int > 0)", "peer": request.remote})
         return web.json_response({"ok": False, "reason": "vmid required (int > 0)"}, status=400)
-    if not cmd:
-        return web.json_response({"ok": False, "reason": "cmd required"}, status=400)
-    ok, why = _check_allowlist(cmd)
+    ok, why = _match_template(vmid, cmd)
     if not ok:
+        _audit({"conn_id": "http", "vmid": vmid, "cmd": cmd, "result": "rejected", "reason": why, "peer": request.remote})
         return web.json_response({"ok": False, "reason": why}, status=403)
     timeout_s = max(1, min(timeout_s, MAX_TIMEOUT_S))
     started = time.time()
     import uuid
     conn_id = uuid.uuid4().hex[:8]
-    argv = ["pct", "exec", str(vmid), "--", "bash", "-lc"] + [" ".join(cmd)]
+    argv = ["pct", "exec", str(vmid), "--"] + cmd
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -322,20 +279,25 @@ class ws_pct_stream:
             return ws
         q = dict(request.query)
         unit = q.get("unit") if isinstance(q.get("unit"), str) else None
-        lines = int(q.get("lines", 200))
-        idletimeout = int(q.get("idletimeout_s", 600))
-        if not unit:
-            await ws.send_json({"error": "unit required"})
-            await ws.close()
-            return ws
-
-        cmd = ["pct", "exec", str(vmid), "--", "bash", "-lc",
-               f"journalctl -u {shlex.quote(unit)} -f --no-pager -n {lines}"]
-        ok, why = _check_allowlist(["journalctl"])
-        if not ok:
+        try:
+            lines = max(1, min(int(q.get("lines", 200)), MAX_LINES))
+            idletimeout = max(1, min(int(q.get("idletimeout_s", 600)), 3600))
+        except (TypeError, ValueError):
+            lines, idletimeout = None, None
+        why = ""
+        if lines is None:
+            why = "lines and idletimeout_s must be integers"
+        elif not unit or not UNIT_RE.match(unit):
+            why = "unit required and must match UNIT_RE"
+        elif not (VMID_MIN <= vmid <= VMID_MAX):
+            why = f"vmid outside {VMID_MIN}-{VMID_MAX}"
+        if why:
+            _audit({"conn_id": "ws-stream", "vmid": vmid, "unit": unit, "result": "rejected", "reason": why, "peer": request.remote})
             await ws.send_json({"error": why})
             await ws.close()
             return ws
+
+        cmd = ["pct", "exec", str(vmid), "--", "journalctl", "-u", unit, "-f", "--no-pager", "-n", str(lines)]
         _audit({"conn_id": "ws-stream", "vmid": vmid, "cmd": cmd, "result": "stream-open"})
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
@@ -378,15 +340,18 @@ def build_app() -> web.Application:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=9000)
-    parser.add_argument("--host", type=str, default="0.0.0.0")
+    parser.add_argument("--host", type=str, default="")  # empty: bind HOMELAB_CLI_BIND_HOSTS
     args = parser.parse_args()
     STATE.secret = _read_secret()
 
     ips = _resolve_ips(BIND_HOSTS)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    bind = ips if not args.host == "0.0.0.0" else [args.host]
-    logging.info("homelab-cli listening on %s:%d, bind_ips=%s", args.host, args.port, ips)
-    web.run_app(build_app(), host=args.host, port=args.port, access_log=None, print=lambda *_: None)
+    bind = [args.host] if args.host else ips
+    if not bind:
+        sys.exit("homelab-cli: no bind address resolved from HOMELAB_CLI_BIND_HOSTS; refusing to bind 0.0.0.0")
+    STATE.bound_ips = bind
+    logging.info("homelab-cli listening on %s port %d", bind, args.port)
+    web.run_app(build_app(), host=bind, port=args.port, access_log=None, print=lambda *_: None)
 
 
 if __name__ == "__main__":

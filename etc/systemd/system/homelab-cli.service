@@ -8,7 +8,7 @@ Type=simple
 User=root
 WorkingDirectory=/root/.homelab-cli
 Environment=HOMELAB_SOPS_KEY=/root/.sops/age.key
-Environment=HOMELAB_CLI_BIND_HOSTS=192.168.5.11,100.91.126.26
+Environment=HOMELAB_CLI_BIND_HOSTS=192.168.5.11
 Environment=HOMELAB_CLI_TS_WINDOW_S=60
 ExecStart=/usr/local/sbin/homelab-cli-start.sh
 ExecStopPost=-/usr/bin/rm -f /run/secrets/homelab-cli-secret.env

@@ -138,6 +138,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"ok": False, "error": f"bad_json:{e}"})
             return
         try:
+            # HOT-001 (2026-11-30, Dan approved): approve and deny only from r2 itself.
+            # Real approvals come from resources-review-matrixd via resources_review_lib, not this API.
+            if u.path in ("/approve", "/deny") and self._client_ip() not in ("127.0.0.1", "::1"):
+                _log({"action": "refused_remote_write", "path": u.path, "ip": self._client_ip()})
+                self._json(403, {"ok": False, "error": "forbidden_remote_write"})
+                return
             if u.path == "/approve":
                 out = rr.approve(str(body.get("id") or ""), by=str(body.get("by") or "api"))
                 _log({"action": "approve", **{k: out.get(k) for k in ("ok", "error")}})

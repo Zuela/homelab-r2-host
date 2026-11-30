@@ -10,6 +10,6 @@ ENV_FILE="$ENV_DIR/homelab-cli-secret.env"
 sops --decrypt /etc/secrets/homelab-cli-secret.sops > "$ENV_FILE"
 chmod 600 "$ENV_FILE"
 export HOMELAB_CLI_SECRET_PATH="$ENV_FILE"
-export HOMELAB_CLI_BIND_HOSTS="${HOMELAB_CLI_BIND_HOSTS:-192.168.5.11,100.91.126.26}"
+export HOMELAB_CLI_BIND_HOSTS="${HOMELAB_CLI_BIND_HOSTS:-192.168.5.11}"
 export HOMELAB_CLI_TS_WINDOW_S="${HOMELAB_CLI_TS_WINDOW_S:-60}"
 exec /usr/bin/python3 /usr/local/sbin/homelab-cli.py

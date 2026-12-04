@@ -1,0 +1,5 @@
+# Resources store: index approved resources and keep short stub notes in the Obsidian vault.
+# Dan approved 2026-12-04 21:50 UTC. Script: /usr/local/sbin/resources-store-sync
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+*/5 * * * * root flock -n /run/resources-store-sync.lock /usr/local/sbin/resources-store-sync >/dev/null 2>>/var/log/resources-store-sync.err

@@ -1,0 +1,30 @@
+#!/bin/bash
+# andr-routes-export (Dan 2026-12-04, token-burn review): outreach route lists from the live andr-data Postgres, read only.
+#   andr-routes-export [--list acts|companies|all] [--out DIR] --why "reason / who asked"
+# acts = every Fit/Maybe act (Dan's review call, else the rules call) with management, managers, best contact;
+# companies = management companies linked to those acts, with people and ways in. Column notes and known gaps:
+# /usr/local/lib/andr/routes-export/COLUMNS-AND-GAPS.txt. SQL next to it (first built 2026-12-04 in /root/review-build/routes-lists).
+# Session is forced read only (default_transaction_read_only); COPY TO STDOUT only.
+# Prints a short summary per file (path, rows, bytes, sha256, 3-line preview), never the file. Logs to /tank/andr/exports.log.
+# Deliver the CSV by attaching it (SendUserFile) or loading it into a Sheet, not by pasting it into chat.
+set -euo pipefail
+LIST=all; OUT=/var/tmp/andr-exports; WHY=""
+while [ $# -gt 0 ]; do case "$1" in
+  --list) LIST=$2; shift 2;; --out) OUT=$2; shift 2;; --why) WHY=$2; shift 2;;
+  -h|--help) sed -n '2,9p' "$0"; exit 0;; *) echo "unknown arg $1" >&2; exit 2;; esac; done
+[ -n "$WHY" ] || { echo "--why is required (logged to /tank/andr/exports.log)" >&2; exit 2; }
+case "$LIST" in all) lists="acts companies";; acts|companies) lists=$LIST;; *) echo "--list acts|companies|all" >&2; exit 2;; esac
+SQL=/usr/local/lib/andr/routes-export; mkdir -p "$OUT"; d=$(date +%Y%m%d); summary=()
+for l in $lists; do
+  f="$OUT/routes-$l-$d.csv"
+  pct exec 221 -- docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on' andr-data-postgres-1 \
+    psql -U postgres -d andr -v ON_ERROR_STOP=1 -X -q -P pager=off < "$SQL/$l.sql" > "$f.tmp"
+  mv "$f.tmp" "$f"
+  read -r rows extra < <(python3 -c 'import csv,sys,collections
+r=list(csv.DictReader(open(sys.argv[1])));c=collections.Counter(x.get("call","") for x in r)
+print(len(r), ("("+", ".join(f"{v} {k}" for k,v in c.most_common())+")") if "call" in (r[0] if r else {}) else "")' "$f")
+  bytes=$(stat -c %s "$f"); sha=$(sha256sum "$f" | cut -c1-16)
+  echo "== $l: $f"; echo "rows $rows $extra, $bytes bytes, sha256 $sha"; head -4 "$f" | cut -c1-160
+  summary+=("$l $rows rows")
+done
+printf '%s | andr-routes-export --list %s: %s | %s | r2 script | files in %s\n' "$(date +%F)" "$LIST" "$(IFS=,; echo "${summary[*]}")" "$WHY" "$OUT" >> /tank/andr/exports.log

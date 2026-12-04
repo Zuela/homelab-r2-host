@@ -1,0 +1,6 @@
+# AndR Monday check: capture report + Dagster check as a script, Claude only when the alert says ATTENTION (Dan approved 2026-12-04, token-burn review).
+# weekly_signal_capture runs Mon 14:00 ET; this runs two hours later. System clock is ET.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+HOME=/root
+0 16 * * 1 root /usr/local/sbin/andr-monday-check >>/var/log/andr-monday-check/cron.log 2>&1

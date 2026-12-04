@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Query the resources store index (built by resources-store-sync). JSON out.
+
+  resources get <id>            one resource, with full text and image paths
+  resources search <words>      full-text search over title, summary, tags, body
+  resources tag <tag>           resources with that tag or bucket
+  resources recent [n]          newest by date_saved (default 10)
+Paths are relative to the vault-sync repo (/tank/agent-net/vault-sync/repo).
+"""
+import json, os, sqlite3, sys
+
+DB = os.path.join(os.environ.get("RESOURCES_STORE_STATE", "/var/lib/resources-store"), "index.sqlite")
+COLS = "id, title, path, date_saved, author, summary, tags, sources, assets"
+
+
+def rows(cur):
+    out = []
+    for r in cur:
+        d = dict(r)
+        for k in ("tags", "sources", "assets", "buckets"):
+            if k in d and isinstance(d[k], str):
+                d[k] = json.loads(d[k])
+        out.append(d)
+    return out
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    db = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+    db.row_factory = sqlite3.Row
+    cmd, args = argv[1], argv[2:]
+    if cmd == "get" and args:
+        res = rows(db.execute("select *, buckets from resources where id = ? or path = ?", (args[0], args[0])))
+    elif cmd == "search" and args:
+        q = " ".join('"%s"' % w.replace('"', "") for w in args)
+        res = rows(db.execute(f"select {', '.join('r.' + c.strip() for c in COLS.split(','))} from resources_fts f join resources r on r.id = f.id where resources_fts match ? order by rank limit 25", (q,)))
+    elif cmd == "tag" and args:
+        res = rows(db.execute(f"select {COLS} from resources where id in (select id from tags where tag = ?) order by date_saved desc", (args[0].lower(),)))
+    elif cmd == "recent":
+        n = int(args[0]) if args else 10
+        res = rows(db.execute(f"select {COLS} from resources order by date_saved desc, id desc limit ?", (n,)))
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    print(json.dumps(res, indent=1, ensure_ascii=False))
+    return 0 if res else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

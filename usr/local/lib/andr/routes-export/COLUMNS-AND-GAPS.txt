@@ -1,0 +1,36 @@
+Outreach route lists: read-only export from live andr-data Postgres on r2
+Built 2026-12-04 ~15:45 UTC. Container andr-data-postgres-1 (CT 221), db andr, migration level 0043_asks.sql.
+Session forced read only (PGOPTIONS default_transaction_read_only=on); SELECT / COPY TO STDOUT only. No writes, no loads, nothing sent to outside services.
+The SQL used is saved next to these files: common.sql, acts.sql, companies.sql.
+
+FILES
+- acts_fit_maybe.csv: 742 acts (695 Fit, 47 Maybe), one row per act, sorted Fit then Maybe, by listeners.
+- companies.csv: 175 management companies linked to at least one of those acts, sorted by fit act count then summed listeners.
+- Multi-value cells use " | " between items, in the same order across the paired columns (company, id, status, source; manager, email y/n, email, LinkedIn y/n, LinkedIn). Routes use " || ".
+
+TABLES / VIEWS USED
+- review_src.act (the review app's act view): name, home country (with gtm.artist_country_fix), rules call (gtm.targeting_current), Dan's call (gtm.targeting_decision_current), Spotify monthly listeners (targeting evidence, else latest catalogue.metric_history).
+- Final call = Dan's latest review decision if any, else the latest targeting-rules call. call_source says which. 627 of 742 come from Dan's decisions, 115 from rules with no decision yet.
+  Dan's overrides that change the call: maybe->fit 13, fit->maybe 4, not fit->fit 1, not fit->maybe 1, your call->fit 1. (52 rules "maybe" acts Dan set to not fit are left out, as are 1 fit->not fit and 1 fit->out.)
+- review_src.act_ids: Soundcharts id (all 742 have one).
+- gtm.artist_score_current: score_run_judgement and score_run (see "score" below). review_src.act_genres for genre, falling back to the score run genre.
+- review_src.act_links (ops.roster_current approved links + pending ops.team_link) joined to ops.team_link for the source text and ops.company_any for name/market. Kept: current approved links and pending links. Dropped: management links marked former / not managed / unclear.
+- ops.artist_contact_current (approved, current) plus pending current rows of ops.artist_contact_link; person details from ops.person_current, falling back to the latest non-rejected ops.person_fact (pending) for name/email/LinkedIn.
+- Best point of contact: is_best_poc on ops.artist_contact_current (ops.best_poc).
+- Agent company and label: same team links, roles agency and label.
+- Team last checked: latest of team link last_seen, contact checked_at, gtm.role_check checked_at.
+- Companies: ops.company_any / ops.company_current, ops.company_hubspot, review_src.company_people (people held at company), review_src.ways_in (gtm.way_in + way_in_stage, the app's Ways in) and ops.route_current (routes ledger).
+
+ODD / GAPS
+1. No numeric score exists in the store. "score" is given as the score-run fit_judgement (fit / maybe / heritage / not_fit ...) from gtm.artist_score_current; 178 acts were never in a score run, so it is blank for them.
+2. HubSpot company ids: ops.company_hubspot is empty (0 rows) and no hubspot_company keys exist, so hubspot_company_id and hubspot_stage are blank everywhere. gtm.conversation_event (the app's conversation state) is also empty.
+3. Company website: ops.company_fact has no website rows; company LinkedIn URLs are not held anywhere. Both columns blank.
+4. ROSTR slug/link: not stored. Only whether a team link or contact came from ROSTR (source_type rostr): rostr_sourced yes for 330 acts. rostr_slug is blank.
+5. "markets" mixes ISO home country (GB, US, FR...) with ops.market ids of the management company (uk, us-ny, us-other, eu, unknown...); the store uses those two vocabularies.
+6. Company "country" is the ops market id (uk 97, unknown 27, us-other 21, eu 21, us-ny 6, ca 2, apac 1); no per-company country field.
+7. 198 of 742 acts have no current management company link. 19 of those still have a named manager from contacts (e.g. David Guetta: two approved managers, no company link). 21 acts have more than one management company.
+8. All 175 companies have only approved links to these acts; no pending management links touch a Fit/Maybe act (the 10 pending team links are agency or elsewhere).
+9. Ways in and the routes ledger overlap: the routes seed was copied into gtm.way_in, so most company routes appear twice (tagged "ways_in" vs "route"). 45 companies have at least one.
+10. named_managers_on_these_acts (companies.csv) lists any manager contact on the company's Fit/Maybe acts whose contact company is this company or blank, so a few contacts filed without a company can show under more than one company (e.g. Tom Windish under ATC).
+11. 21 acts have no genre; 3 acts have no home country.
+12. gtm.act_check is empty (0 rows) though the runbook says review_checks writes there; team checks are in gtm.role_check instead (212 rows, latest 2026-11-28).

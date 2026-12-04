@@ -1,0 +1,27 @@
+#!/bin/bash
+# andr-monday-check (token-burn review, Dan 2026-12-04): weekly capture report + Dagster check with no Claude session.
+# Always posts a compact summary via lab-notify. Title says ATTENTION when the capture report lists problems, either
+# script fails, a scheduled job's last run is not SUCCESS, or the nightly restore test is not ok. Then ask a thread to
+# look, pasting the summary; the full output is in /var/log/andr-monday-check/<date>.log.
+set -uo pipefail
+LOGDIR=/var/log/andr-monday-check; mkdir -p "$LOGDIR"; LOG="$LOGDIR/$(date +%F).log"
+cap=$(timeout 600 /usr/local/sbin/andr-capture-report 2>&1); cap_rc=$?
+dag=$(timeout 300 /usr/local/sbin/andr-dagster-check 2>&1); dag_rc=$?
+printf '== andr-capture-report (exit %s)\n%s\n\n== andr-dagster-check (exit %s)\n%s\n' "$cap_rc" "$cap" "$dag_rc" "$dag" > "$LOG"
+issues=()
+[ $cap_rc -ne 0 ] && issues+=("capture report exit $cap_rc")
+[ $dag_rc -ne 0 ] && issues+=("dagster check exit $dag_rc")
+prob=$(grep -m1 '^Problems:' <<<"$cap" | sed 's/^Problems: //'); [ -z "$prob" ] && prob="(no Problems line)"
+[ "$prob" != "none" ] && issues+=("capture: $prob")
+bad=$(awk '/^last run per job:/{f=1;next} /^restore test:/{f=0} f && NF>=2 && $2!="SUCCESS"{print $1" "$2}' <<<"$dag" | paste -sd, -)
+[ -n "$bad" ] && issues+=("jobs not SUCCESS: $bad")
+grep -q '^restore test: .*"ok":true' <<<"$dag" || issues+=("restore test not ok")
+summary="$(grep -m1 '^Capture ' <<<"$cap")
+$(grep -m1 '^Acts:' <<<"$cap")
+$(grep -m1 '^Soundcharts signals:' <<<"$cap")
+$(grep -m1 '^Fit acts with an upcoming show' <<<"$cap")
+log: $LOG"
+if [ ${#issues[@]} -eq 0 ]; then title="AndR Monday check: OK"
+else title="AndR Monday check: ATTENTION"; summary="$(printf -- '- %s\n' "${issues[@]}")
+$summary"; fi
+printf '%s\n' "$summary" | /usr/local/sbin/lab-notify "$title"

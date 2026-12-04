@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Resources store: index approved resources and keep a one-way read copy in the Obsidian vault.
+
+System of record: the vault-sync repo (accepted notes under "3 - Resources/", images under
+"3 - Resources/Assets/"). This script never writes to the repo.
+
+1. Index: every accepted note -> /var/lib/resources-store/index.jsonl and index.sqlite (FTS5),
+   keyed by proposal_id. Query with /usr/local/sbin/resources.
+2. Obsidian copy (one way): note and its embedded images are copied to the same relative path
+   in the r2 vault, which Obsidian Sync carries to the Mac. A vault file is only written when it
+   is missing or still matches what this script last wrote, so edits made in Obsidian are kept
+   (logged as "kept_local_edit"). Nothing is ever deleted from the vault.
+
+Usage: resources-store-sync [--dry-run] [--no-export]
+Dan approved 2026-12-04 (harness migration thread, Q-B1).
+"""
+import argparse, datetime, hashlib, json, os, pwd, re, shutil, sqlite3, sys
+from pathlib import Path
+
+REPO = Path(os.environ.get("VAULT_SYNC_REPO", "/tank/agent-net/vault-sync/repo"))
+VAULT = Path(os.environ.get("OBSIDIAN_VAULT", "/home/obsidian/vaults/zueyrebro"))
+STATE = Path(os.environ.get("RESOURCES_STORE_STATE", "/var/lib/resources-store"))
+PREFIX = "3 - Resources/"
+ASSETS = PREFIX + "Assets/"
+EMBED = re.compile(r"!\[\[(" + re.escape(ASSETS) + r"[^\]|]+)(?:\|[^\]]*)?\]\]")
+LOG = Path(os.environ.get("RESOURCES_STORE_LOG", "/var/log/resources-store-sync.jsonl"))
+
+
+def sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def frontmatter(text: str) -> dict:
+    if not text.startswith("---\n"):
+        return {}
+    end = text.find("\n---", 4)
+    if end < 0:
+        return {}
+    try:
+        import yaml
+        d = yaml.safe_load(text[4:end]) or {}
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def accepted_notes():
+    root = REPO / PREFIX
+    for p in sorted(root.rglob("*.md")):
+        rel = p.relative_to(REPO).as_posix()
+        if rel.startswith(ASSETS):
+            continue
+        yield rel, p
+
+
+def build_records():
+    recs = []
+    for rel, p in accepted_notes():
+        text = p.read_text(encoding="utf-8", errors="replace")
+        fm = frontmatter(text)
+        body = text.split("\n---", 2)[-1] if text.startswith("---\n") else text
+        assets = sorted(set(EMBED.findall(text)))
+        recs.append({
+            "id": fm.get("proposal_id") or rel,
+            "title": fm.get("title") or p.stem,
+            "path": rel,
+            "folder": rel[len(PREFIX):].split("/")[0],
+            "date_saved": str(fm.get("date_saved") or ""),
+            "tags": [str(t) for t in (fm.get("tags") or [])],
+            "buckets": [str(t) for t in (fm.get("buckets") or [])],
+            "sources": [str(t) for t in (fm.get("sources") or [])],
+            "author": str(fm.get("author") or ""),
+            "summary": str(fm.get("summary") or ""),
+            "assets": assets,
+            "assets_present": [a for a in assets if (REPO / a).is_file()],
+            "lif_sha256": fm.get("lif_sha256"),
+            "note_sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "body": body.strip(),
+        })
+    return recs
+
+
+def write_index(recs, dry):
+    if dry:
+        return
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = STATE / "index.jsonl.tmp"
+    with tmp.open("w", encoding="utf-8") as f:
+        for r in recs:
+            f.write(json.dumps({k: v for k, v in r.items() if k != "body"}, ensure_ascii=False) + "\n")
+    tmp.replace(STATE / "index.jsonl")
+    dbt = STATE / "index.sqlite.tmp"
+    if dbt.exists():
+        dbt.unlink()
+    db = sqlite3.connect(dbt)
+    db.execute("create table resources (id text primary key, title text, path text, folder text, date_saved text, author text, summary text, tags text, buckets text, sources text, assets text, note_sha256 text, body text)")
+    db.execute("create table tags (id text, tag text)")
+    db.execute("create virtual table resources_fts using fts5(id unindexed, title, summary, tags, body)")
+    for r in recs:
+        db.execute("insert or replace into resources values (?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+            r["id"], r["title"], r["path"], r["folder"], r["date_saved"], r["author"], r["summary"],
+            json.dumps(r["tags"]), json.dumps(r["buckets"]), json.dumps(r["sources"]), json.dumps(r["assets"]),
+            r["note_sha256"], r["body"]))
+        for t in set(r["tags"] + r["buckets"]):
+            db.execute("insert into tags values (?,?)", (r["id"], t.lower()))
+        db.execute("insert into resources_fts values (?,?,?,?,?)", (r["id"], r["title"], r["summary"], " ".join(r["tags"]), r["body"]))
+    db.commit()
+    db.close()
+    dbt.replace(STATE / "index.sqlite")
+
+
+def export(recs, dry):
+    statef = STATE / "exported.json"
+    try:
+        last = json.loads(statef.read_text())
+    except Exception:
+        last = {}
+    ob = pwd.getpwnam("obsidian")
+    counts = {"copied": 0, "updated": 0, "same": 0, "kept_local_edit": 0, "missing_source": 0}
+    events = []
+    paths = []
+    for r in recs:
+        paths.append(r["path"])
+        paths.extend(r["assets"])
+    for rel in dict.fromkeys(paths):
+        src, dst = REPO / rel, VAULT / rel
+        if not src.is_file():
+            counts["missing_source"] += 1
+            continue
+        s = sha(src)
+        if dst.is_file():
+            d = sha(dst)
+            if d == s:
+                counts["same"] += 1
+                last[rel] = s
+                continue
+            if last.get(rel) != d:
+                counts["kept_local_edit"] += 1
+                events.append({"path": rel, "action": "kept_local_edit"})
+                continue
+            action = "updated"
+        else:
+            action = "copied"
+        counts[action] += 1
+        events.append({"path": rel, "action": action})
+        if not dry:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            for parent in [dst.parent, *dst.parent.parents]:
+                if parent == VAULT or VAULT not in parent.parents:
+                    break
+                os.chown(parent, ob.pw_uid, ob.pw_gid)
+            tmp = dst.with_name("." + dst.name + ".rss-tmp")
+            shutil.copyfile(src, tmp)
+            os.chown(tmp, ob.pw_uid, ob.pw_gid)
+            os.chmod(tmp, 0o644)
+            tmp.replace(dst)
+            last[rel] = s
+    if not dry:
+        statef.write_text(json.dumps(last, indent=1, sort_keys=True))
+    return counts, events
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--no-export", action="store_true")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    a = ap.parse_args()
+    recs = build_records()
+    write_index(recs, a.dry_run)
+    counts, events = ({}, []) if a.no_export else export(recs, a.dry_run)
+    line = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "dry_run": a.dry_run, "resources": len(recs), **counts,
+            "events": events[:50] if (a.verbose or a.dry_run) else [e for e in events if e["action"] != "same"][:50]}
+    print(json.dumps(line, ensure_ascii=False) if not a.verbose else json.dumps(line, indent=1, ensure_ascii=False))
+    if not a.dry_run:
+        with LOG.open("a") as f:
+            f.write(json.dumps({k: v for k, v in line.items() if k != "events" or v}, ensure_ascii=False) + "\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

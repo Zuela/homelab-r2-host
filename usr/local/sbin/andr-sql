@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""andr-sql (Dan 2026-12-04, token-burn review): read-only queries on the live andr-data Postgres (CT 221, db andr).
+
+  andr-sql "SELECT ..."              run a query, print at most --max rows (default 40), cells cut to 80 chars
+  andr-sql -f query.sql              same, SQL from a file
+  andr-sql --out FILE.csv "SELECT"   save the full result as CSV, print only rows/bytes/5-line preview
+  andr-sql --tables [schema]         tables and views with row estimates
+  andr-sql --describe schema.table   columns and types
+  andr-sql --profile schema.table    per column: % empty, distinct count, min/max, top 3 values (no rows read into chat)
+
+Schema cheat sheet and known gotchas: /usr/local/lib/andr/SCHEMA.md (read it before writing queries).
+The session is forced read only (default_transaction_read_only) with a 60s statement timeout. Writes fail.
+"""
+import csv, io, subprocess, sys, argparse
+
+PSQL = ["pct", "exec", "221", "--", "docker", "exec", "-i",
+        "-e", "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=60000",
+        "andr-data-postgres-1", "psql", "-U", "postgres", "-d", "andr",
+        "-v", "ON_ERROR_STOP=1", "-X", "-q", "--csv", "-P", "pager=off"]
+
+
+def run(sql):
+    p = subprocess.run(PSQL, input=sql, capture_output=True, text=True)
+    if p.returncode != 0:
+        sys.stderr.write(p.stderr.strip()[-2000:] + "\n")
+        sys.exit(p.returncode or 1)
+    return p.stdout
+
+
+def rows_of(out):
+    return list(csv.reader(io.StringIO(out)))
+
+
+def cut(v, n):
+    v = v.replace("\n", " ")
+    return v if len(v) <= n else v[: n - 1] + "…"
+
+
+def show(rows, maxrows, width=80):
+    if not rows:
+        print("(no result)")
+        return
+    head, body = rows[0], rows[1:]
+    shown = [[cut(c, width) for c in r] for r in [head] + body[:maxrows]]
+    w = [max(len(r[i]) for r in shown) for i in range(len(head))]
+    for j, r in enumerate(shown):
+        print(" | ".join(c.ljust(w[i]) for i, c in enumerate(r)).rstrip())
+        if j == 0:
+            print("-+-".join("-" * x for x in w))
+    more = len(body) - maxrows
+    print(f"({len(body)} rows{', ' + str(more) + ' not shown; use --out FILE.csv for all' if more > 0 else ''})")
+
+
+def q(s):
+    return "'" + s.replace("'", "''") + "'"
+
+
+def split_name(t):
+    if "." not in t:
+        sys.exit("give schema.table, e.g. review_src.act")
+    return t.split(".", 1)
+
+
+def profile(t, maxcols):
+    s, n = split_name(t)
+    cols = rows_of(run(f"""select column_name, data_type from information_schema.columns
+        where table_schema={q(s)} and table_name={q(n)} order by ordinal_position"""))[1:]
+    if not cols:
+        sys.exit(f"no such table/view: {t}")
+    total = rows_of(run(f'select count(*) from "{s}"."{n}"'))[1][0]
+    print(f"{t}: {total} rows, {len(cols)} columns" + (f" (profiling first {maxcols})" if len(cols) > maxcols else ""))
+    ordered = ("integer", "bigint", "smallint", "numeric", "real", "double precision", "date",
+               "timestamp with time zone", "timestamp without time zone")
+    out = [["column", "type", "empty%", "distinct", "min", "max", "top values (count)"]]
+    for c, ty in cols[:maxcols]:
+        col = f'"{c}"'
+        mm = f", min({col})::text, max({col})::text" if ty in ordered else ", null, null"
+        stats = rows_of(run(f'select count(*) - count({col}), count(distinct {col}::text){mm} from "{s}"."{n}"'))[1]
+        top = [] if stats[1] == total else rows_of(run(f'''select left({col}::text, 40), count(*) from "{s}"."{n}" where {col} is not null
+            group by 1 order by 2 desc, 1 limit 3'''))[1:]
+        empty = f"{100 * int(stats[0]) / int(total):.0f}" if int(total) else "-"
+        out.append([c, ty.replace("timestamp with time zone", "timestamptz"), empty, stats[1],
+                    stats[2] or "", stats[3] or "", "all unique" if stats[1] == total and int(total) > 3 else "; ".join(f"{v} ({k})" for v, k in top)])
+    show(out, 10_000, width=60)
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("sql", nargs="?")
+    ap.add_argument("-f")
+    ap.add_argument("--out")
+    ap.add_argument("--max", type=int, default=40)
+    ap.add_argument("--tables", nargs="?", const="")
+    ap.add_argument("--describe")
+    ap.add_argument("--profile")
+    ap.add_argument("--maxcols", type=int, default=40)
+    ap.add_argument("-h", "--help", action="store_true")
+    a = ap.parse_args()
+    if a.help or not any([a.sql, a.f, a.tables is not None, a.describe, a.profile]):
+        print(__doc__.strip())
+        return
+    if a.tables is not None:
+        where = f"and n.nspname={q(a.tables)}" if a.tables else "and n.nspname not in ('pg_catalog','information_schema','pg_toast')"
+        show(rows_of(run(f"""select n.nspname||'.'||c.relname as name,
+            case c.relkind when 'r' then 'table' when 'v' then 'view' when 'm' then 'matview' end as kind,
+            case when c.relkind in ('r','m') then greatest(c.reltuples,0)::bigint::text else '' end as est_rows
+            from pg_class c join pg_namespace n on n.oid=c.relnamespace
+            where c.relkind in ('r','v','m') {where} order by 1""")), 10_000)
+        return
+    if a.describe:
+        s, n = split_name(a.describe)
+        show(rows_of(run(f"""select column_name, data_type, is_nullable from information_schema.columns
+            where table_schema={q(s)} and table_name={q(n)} order by ordinal_position""")), 10_000)
+        return
+    if a.profile:
+        profile(a.profile, a.maxcols)
+        return
+    sql = open(a.f).read() if a.f else a.sql
+    out = run(sql)
+    if a.out:
+        open(a.out, "w").write(out)
+        r = rows_of(out)
+        print(f"{a.out}: {max(len(r) - 1, 0)} rows, {len(out.encode())} bytes")
+        for line in out.splitlines()[:5]:
+            print(cut(line, 160))
+        return
+    show(rows_of(out), a.max)
+
+
+if __name__ == "__main__":
+    main()

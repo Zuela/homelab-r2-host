@@ -6,13 +6,15 @@ System of record: the vault-sync repo (accepted notes under "3 - Resources/", im
 
 1. Index: every accepted note -> /var/lib/resources-store/index.jsonl and index.sqlite (FTS5),
    keyed by proposal_id. Query with /usr/local/sbin/resources.
-2. Obsidian copy (one way): note and its embedded images are copied to the same relative path
-   in the r2 vault, which Obsidian Sync carries to the Mac. A vault file is only written when it
-   is missing or still matches what this script last wrote, so edits made in Obsidian are kept
-   (logged as "kept_local_edit"). Nothing is ever deleted from the vault.
+2. Obsidian stubs (one way): each resource gets one short note at the same relative path in the
+   r2 vault (title, summary, tags, source, link and ID back to the store); Obsidian Sync carries it
+   to the Mac. Full text and images stay in the store only. A vault file is only written or
+   removed when it is missing or still matches what this script last wrote, so edits made in
+   Obsidian are kept (logged as "kept_local_edit" / "kept_changed"). It only ever removes files it
+   wrote itself and that are unchanged (Dan 2026-12-04: lightweight copy, drop backfill images).
 
 Usage: resources-store-sync [--dry-run] [--no-export]
-Dan approved 2026-12-04 (harness migration thread, Q-B1).
+Dan approved 2026-12-04 (harness migration thread, Q-B1; stubs and 5-min cron 21:50 UTC).
 """
 import argparse, datetime, hashlib, json, os, pwd, re, shutil, sqlite3, sys
 from pathlib import Path
@@ -109,25 +111,62 @@ def write_index(recs, dry):
     dbt.replace(STATE / "index.sqlite")
 
 
+GITEA = os.environ.get("VAULT_SYNC_WEB", "http://192.168.4.29:3000/homelab/vault-sync/src/branch/main/")
+
+
+def stub(r) -> str:
+    """Short Obsidian note: what it is and where the full resource lives. No body, no images."""
+    from urllib.parse import quote
+    q = lambda v: json.dumps(v, ensure_ascii=False)
+    fm = ["---", f"title: {q(r['title'])}", f"resource_id: {q(r['id'])}", f"date_saved: {q(r['date_saved'])}"]
+    if r["author"]:
+        fm.append(f"author: {q(r['author'])}")
+    fm.append("tags:" + ("" if r["tags"] else " []"))
+    fm += [f"  - {q(t)}" for t in r["tags"]]
+    fm.append("sources:" + ("" if r["sources"] else " []"))
+    fm += [f"  - {q(t)}" for t in r["sources"]]
+    fm += ["store: resources-store", "---", "", f"# {r['title']}", ""]
+    if r["summary"]:
+        fm += [r["summary"], ""]
+    if r["sources"]:
+        fm += [f"Source: {r['sources'][0]}", ""]
+    fm += [f"Full text and images: [resources store]({GITEA}{quote(r['path'])})",
+           f"Resource ID: `{r['id']}` (on r2: `resources get {r['id']}`)", ""]
+    return "\n".join(fm)
+
+
+def _write(dst: Path, data: bytes, ob):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    for parent in [dst.parent, *dst.parent.parents]:
+        if parent == VAULT or VAULT not in parent.parents:
+            break
+        os.chown(parent, ob.pw_uid, ob.pw_gid)
+    tmp = dst.with_name("." + dst.name + ".rss-tmp")
+    tmp.write_bytes(data)
+    os.chown(tmp, ob.pw_uid, ob.pw_gid)
+    os.chmod(tmp, 0o644)
+    tmp.replace(dst)
+
+
 def export(recs, dry):
+    """One short stub note per resource at its relative path in the vault.
+    A vault file is only written or removed if it is missing or still exactly what this script last
+    wrote (exported.json). Files this script wrote earlier that are no longer wanted (the full notes
+    and images from the 2026-12-04 backfill) are removed, again only if unchanged."""
     statef = STATE / "exported.json"
     try:
         last = json.loads(statef.read_text())
     except Exception:
         last = {}
     ob = pwd.getpwnam("obsidian")
-    counts = {"copied": 0, "updated": 0, "same": 0, "kept_local_edit": 0, "missing_source": 0}
+    counts = {"copied": 0, "updated": 0, "same": 0, "kept_local_edit": 0, "removed": 0, "kept_changed": 0}
     events = []
-    paths = []
+    wanted = {}
     for r in recs:
-        paths.append(r["path"])
-        paths.extend(r["assets"])
-    for rel in dict.fromkeys(paths):
-        src, dst = REPO / rel, VAULT / rel
-        if not src.is_file():
-            counts["missing_source"] += 1
-            continue
-        s = sha(src)
+        wanted[r["path"]] = stub(r).encode()
+    for rel, data in wanted.items():
+        dst = VAULT / rel
+        s = hashlib.sha256(data).hexdigest()
         if dst.is_file():
             d = sha(dst)
             if d == s:
@@ -144,17 +183,26 @@ def export(recs, dry):
         counts[action] += 1
         events.append({"path": rel, "action": action})
         if not dry:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            for parent in [dst.parent, *dst.parent.parents]:
-                if parent == VAULT or VAULT not in parent.parents:
-                    break
-                os.chown(parent, ob.pw_uid, ob.pw_gid)
-            tmp = dst.with_name("." + dst.name + ".rss-tmp")
-            shutil.copyfile(src, tmp)
-            os.chown(tmp, ob.pw_uid, ob.pw_gid)
-            os.chmod(tmp, 0o644)
-            tmp.replace(dst)
+            _write(dst, data, ob)
             last[rel] = s
+    for rel in [k for k in last if k not in wanted]:
+        dst = VAULT / rel
+        if not dst.is_file():
+            del last[rel]
+            continue
+        if sha(dst) != last[rel]:
+            counts["kept_changed"] += 1
+            events.append({"path": rel, "action": "kept_changed"})
+            continue
+        counts["removed"] += 1
+        events.append({"path": rel, "action": "removed"})
+        if not dry:
+            dst.unlink()
+            del last[rel]
+            for parent in dst.parents:
+                if parent == VAULT or VAULT not in parent.parents or any(parent.iterdir()):
+                    break
+                parent.rmdir()
     if not dry:
         statef.write_text(json.dumps(last, indent=1, sort_keys=True))
     return counts, events

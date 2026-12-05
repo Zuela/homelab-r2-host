@@ -1,0 +1,19 @@
+#!/bin/bash
+# Matrix ping when intake notes are waiting for a vision recheck (needs_vision). Dan 2026-12-05: "a ping in matrix would be
+# helpful to know if I need to snooze it or let it run (default)". Pings once per distinct waiting set, not while snoozed.
+# Own snooze file on CT 218 (intake-recheck-snooze), separate from the GPU-handoff snooze. Counts and note numbers only.
+set -u
+STATE=/var/lib/intake-recheck; mkdir -p $STATE
+repo=/home/igcap/work/social-intake
+names=$(pct exec 218 -- bash -c "grep -l '^capture_status: needs_vision' $repo/queue/complete/*.md 2>/dev/null" | xargs -r -n1 basename | sort)
+[ -z "$names" ] && { rm -f $STATE/last; exit 0; }
+snooze=$(pct exec 218 -- cat /home/igcap/.intake-recheck-snooze-until 2>/dev/null)
+if [ -n "$snooze" ]; then
+  now=$(date +%s)
+  if [[ "$snooze" =~ ^[0-9]+$ ]]; then end=$snooze; else end=$(( $(date -d "$snooze" +%s 2>/dev/null || echo 0) + 86400 )); fi
+  [ "$now" -lt "$end" ] && exit 0
+fi
+sig=$(echo "$names" | md5sum | cut -d' ' -f1)
+[ "$(cat $STATE/last 2>/dev/null)" = "$sig" ] && exit 0
+n=$(echo "$names" | wc -l); nums=$(echo "$names" | sed 's/-.*//' | paste -sd, -)
+printf '%s note(s) are waiting for a vision recheck (%s): Tesseract-only text, held as needs_vision.\nThey will re-read from the stored slides by default as soon as the Mac (or an llm window on CT 202) is free, then complete on their own.\nTo hold them: intake-recheck-snooze YYYY-MM-DD (or tell Claude). To clear: intake-recheck-snooze off.\n' "$n" "$nums" | lab-notify "intake: $n note(s) waiting for vision recheck" && echo "$sig" > $STATE/last

@@ -1,0 +1,12 @@
+#!/bin/bash
+# Snooze the intake vision recheck (separate from the GPU-handoff snooze /var/lib/gpu-mode/intake-snooze-until).
+#   intake-recheck-snooze 2026-12-07   snoozed through the end of that day (ET date as the CT 218 clock reads it)
+#   intake-recheck-snooze off          clear it (rechecks run by default)
+#   intake-recheck-snooze              show it
+F=/home/igcap/.intake-recheck-snooze-until
+case "${1:-}" in
+  "") pct exec 218 -- cat $F 2>/dev/null || echo "not snoozed" ;;
+  off) pct exec 218 -- rm -f $F && echo "recheck snooze cleared" ;;
+  *) [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ || "$1" =~ ^[0-9]{9,}$ ]] || { echo "need YYYY-MM-DD, epoch seconds or off" >&2; exit 2; }
+     echo "$1" | pct exec 218 -- bash -c "cat > $F && chown igcap $F" && echo "recheck snoozed until $1" ;;
+esac

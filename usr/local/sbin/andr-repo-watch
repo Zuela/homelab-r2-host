@@ -6,6 +6,7 @@ set -u
 STATE=/var/lib/andr-repo-watch
 mkdir -p "$STATE"
 ts=$(date +'%Y-%m-%d %H:%M')
+hour_failed=""
 for repo in andr-ops research conference-tracker; do
   if err=$(timeout 180 git -C "/tank/andr/$repo" pull -q --ff-only 2>&1); then
     echo "$ts ok $repo $(git -C "/tank/andr/$repo" rev-parse --short HEAD)"
@@ -13,11 +14,13 @@ for repo in andr-ops research conference-tracker; do
   else
     n=$(( $(cat "$STATE/$repo.fails" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STATE/$repo.fails"
     echo "$ts FAILED $repo run $n: $(printf '%s' "$err" | tail -1 | cut -c1-160)"
-    if [ "$n" -eq 4 ]; then
-      echo "$repo pull has failed for an hour on r2. See /var/log/andr-repo-watch.log" | /usr/local/sbin/lab-notify "AndR clone not updating" >/dev/null 2>&1 || echo "$ts alert send FAILED"
-    fi
+    [ "$n" -eq 4 ] && hour_failed="$hour_failed $repo"
   fi
 done
+# One alert for every clone that hit an hour of failures this run (2026-12-04, was one per clone), with a lab-fix offer.
+if [ -n "$hour_failed" ]; then
+  echo "Pulls have failed for an hour on r2:$hour_failed. See /var/log/andr-repo-watch.log" | /usr/local/sbin/lab-notify --fix repo-pull "AndR clone not updating" >/dev/null 2>&1 || echo "$ts alert send FAILED"
+fi
 # Sage run freshness (task 0033). Each stale condition alerts once until it is fresh again.
 if stale=$(python3 -I /usr/local/lib/andr/repo_freshness.py 2>&1); then
   if [ -n "$stale" ]; then

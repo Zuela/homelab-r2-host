@@ -1,0 +1,13 @@
+[Unit]
+Description=Relay CT 218 (intake-capture) to the Mac Ollama over Tailscale (2026-12-05, Dan approved)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+# Only CT 218 (192.168.4.66) may connect; r2 reaches the Mac directly on the tailnet.
+ExecStart=/usr/bin/socat TCP-LISTEN:11435,bind=192.168.5.11,fork,reuseaddr,range=192.168.4.66/32 TCP:100.97.81.72:11434
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

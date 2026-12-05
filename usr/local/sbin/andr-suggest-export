@@ -1,17 +1,19 @@
 #!/bin/bash
-# New Suggest tab rows into conference-tracker team/suggestions.csv (andr-ops task 0038). New rows send a count to Matrix. A failure alerts once until it works again.
+# New Suggest tab rows into conference-tracker team/suggestions.csv (andr-ops task 0038). New rows send a count to Matrix.
+# Since 2026-12-04 (ops/LAB-FIX.md): alerts on the 2nd failure in a row, once until it works again, with a lab-fix offer.
 set -u
-ts=$(date +'%Y-%m-%d %H:%M'); FLAG=/var/lib/andr-repo-watch/suggest-failing
+ts=$(date +'%Y-%m-%d %H:%M'); FLAG=/var/lib/andr-repo-watch/suggest-failing; FAILS=/var/lib/andr-repo-watch/suggest-fails
 if out=$(python3 -I /usr/local/lib/andr/suggest_export.py 2>&1); then
-  rm -f "$FLAG"
+  rm -f "$FLAG" "$FAILS"
   if [ -n "$out" ]; then
     echo "$ts exported $out"
     echo "$out new conference suggestion(s) reached the tracker repo." | /usr/local/sbin/lab-notify "Conference suggestion" >/dev/null 2>&1 || echo "$ts alert send FAILED"
   fi
 else
   echo "$ts FAILED: $(printf '%s' "$out" | tail -1 | cut -c1-160)"
-  if [ ! -e "$FLAG" ]; then
+  n=$(( $(cat "$FAILS" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAILS"
+  if [ "$n" -ge 2 ] && [ ! -e "$FLAG" ]; then
     touch "$FLAG"
-    echo "The Suggest tab export failed on r2. See /var/log/andr-suggest-export.log" | /usr/local/sbin/lab-notify "Suggest tab export failing" >/dev/null 2>&1 || echo "$ts alert send FAILED"
+    echo "The Suggest tab export failed twice in a row on r2. See /var/log/andr-suggest-export.log" | /usr/local/sbin/lab-notify --fix suggest-export "Suggest tab export failing" >/dev/null 2>&1 || echo "$ts alert send FAILED"
   fi
 fi

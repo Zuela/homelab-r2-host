@@ -1,0 +1,15 @@
+[Unit]
+Description=lab-fix: Dan approves allow-listed fixes from Matrix #homelab-alerts (ops/LAB-FIX.md)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=MATRIX_RESOURCES_BOT_CREDS=/root/.creds/matrix-resources-bot
+Environment=MATRIX_RESOURCES_TOKEN_FILE=/root/.creds/matrix-resources-bot.token
+ExecStart=/usr/bin/python3 /usr/local/sbin/lab-fix-matrixd.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

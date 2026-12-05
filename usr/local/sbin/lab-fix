@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""lab-fix list | dry-run ACTION | offer ACTION [note]  (ops/LAB-FIX.md). Runs nothing itself: `offer` posts a fresh
+fix offer to #homelab-alerts, and the action only runs when Dan reacts 👍 there."""
+import subprocess, sys
+sys.path.insert(0, '/usr/local/lib/lab-fix')
+import lab_fix
+
+a = sys.argv[1:]
+if not a or a[0] == 'list':
+    for k, v in lab_fix.ACTIONS.items():
+        print(f'{k:16} {v["what"]}')
+    print('paused' if lab_fix.PAUSED.exists() else 'fixes on')
+elif a[0] == 'dry-run' and len(a) == 2 and a[1] in lab_fix.ACTIONS:
+    print(lab_fix.dry_run(a[1]))
+elif a[0] == 'offer' and len(a) >= 2 and a[1] in lab_fix.ACTIONS:
+    note = ' '.join(a[2:]) or 'Fix offered by hand on r2.'
+    sys.exit(subprocess.run(['/usr/local/sbin/lab-notify', '--fix', a[1], f'Fix offer: {a[1]}'], input=note, text=True).returncode)
+else:
+    sys.exit(__doc__)

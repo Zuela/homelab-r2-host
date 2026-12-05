@@ -1,12 +1,32 @@
 #!/usr/bin/env python3
-"""Send one alert to the Matrix homelab-alerts room, plain text, with a title line (Dan 2026-11-02). Usage: lab-notify TITLE < message.
-Joins the room if it has been invited. Falls back to ntfy if Matrix fails, so an alert is never dropped."""
-import json, subprocess, sys
-sys.path[:0] = ['/usr/local/sbin', '/usr/local/lib/andr']
+"""Send one alert to the Matrix homelab-alerts room, plain text, with a title line (Dan 2026-11-02). Usage: lab-notify [--fix ACTION] TITLE < message.
+Joins the room if it has been invited. Falls back to ntfy if Matrix fails, so an alert is never dropped.
+--fix ACTION (2026-12-04, ops/LAB-FIX.md): adds the job's log tail, a dry run and a 👍-to-fix line, and records the offer
+so lab-fix-matrixd runs that allow-listed action when Dan reacts. Every Matrix alert is recorded so thread questions get context."""
+import json, subprocess, sys, time
+from html import escape
+sys.path[:0] = ['/usr/local/sbin', '/usr/local/lib/andr', '/usr/local/lib/lab-fix']
 from matrix_client_simple import MatrixClient
 from matrix_format import render
+import lab_fix
 
-title, msg = sys.argv[1], sys.stdin.read().strip()
+args = sys.argv[1:]
+action = None
+if len(args) >= 2 and args[0] == '--fix':
+    action, args = args[1], args[2:]
+    if action not in lab_fix.ACTIONS:
+        action = None  # unknown action: still send the alert, just without an offer
+title, msg = args[0], sys.stdin.read().strip()
+text, html = f'{title}\n{msg}', render(title, msg)
+if action:
+    tail, dry = lab_fix.log_tail(action), lab_fix.dry_run(action)
+    until = time.strftime('%H:%M', time.localtime(time.time() + lab_fix.EXPIRY_S))
+    paused = ' Fixes are paused right now (!resume to allow).' if lab_fix.PAUSED.exists() else ''
+    cta = f'Fix `{action}`: {lab_fix.ACTIONS[action]["what"]} React 👍 to run it, 👎 to skip (until {until}). Ask questions in this thread.{paused}'
+    text += f'\n\nLog tail:\n{tail}\n\nDry run:\n{dry}\n\n{cta}'
+    html += (f'<p><em>Log tail</em></p><pre>{escape(tail)}</pre><p><em>Dry run</em></p><pre>{escape(dry)}</pre>'
+             f'<p><strong>Fix <code>{escape(action)}</code></strong>: {escape(lab_fix.ACTIONS[action]["what"])} '
+             f'React 👍 to run it, 👎 to skip (until {until}). Ask questions in this thread.{escape(paused)}</p>')
 try:
     room = json.load(open('/root/.creds/matrix-namespace-rooms.json'))['homelab_alerts_room_id']
     c = MatrixClient()
@@ -15,8 +35,13 @@ try:
         c.join(room)
     except Exception:
         pass
-    c.send_text(room, f'{title}\n{msg}', html=render(title, msg))
+    r = c.send_text(room, text, html=html)
     print('sent to Matrix')
+    try:
+        if r.get('event_id'):
+            lab_fix.save_offer(r['event_id'], action, title, text)
+    except Exception as e:
+        print(f'offer not recorded: {str(e)[:120]}')
 except Exception as e:
     print(f'Matrix failed: {str(e)[:160]}, using ntfy')
     fallback = '. /root/.creds/ntfy; curl -fsS -m 10 -H "Authorization: Bearer $(cat "$NTFY_TOKEN_FILE")" -H "Title: $1" --data-binary @- "$NTFY_BASE_URL/homelab-alerts" >/dev/null'

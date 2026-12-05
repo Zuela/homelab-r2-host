@@ -13,6 +13,14 @@ STATE = os.environ.get('SHEET_REFRESH_STATE', '/var/lib/andr-sheet-refresh/state
 SHEET_ID = os.environ.get('SHEET_ID', '1SCS6CCpgEpSn4ZSbN8N3V7sYZ6i1KJNBJ_JrEqJX-D4')
 CLAUDE = os.environ.get('CLAUDE_BIN', 'claude')
 ATTEMPTS, RETRY_WAIT = 3, 60
+# MIG-013 budget: dontAsk, deny every built-in except ToolSearch, turn and USD caps (plus the wall-clock timeouts below).
+DENY = ('Bash,Edit,Write,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch,Agent,Task,Skill,KillShell,BashOutput,'
+        'CronCreate,CronDelete,CronList,RemoteTrigger,PushNotification,SendMessage,ScheduleWakeup,EnterWorktree,ExitWorktree,DesignSync')
+
+
+def bounded(max_turns):
+    return ['--permission-mode', 'dontAsk', '--disallowedTools', DENY, '--max-turns', str(max_turns),
+            '--max-budget-usd', str(3 + max_turns // 5), '--no-session-persistence']
 TOOL = 'mcp__claude_ai_Google_Sheets__update_values'
 READ_TOOL = 'mcp__claude_ai_Google_Sheets__get_values'
 READ_PROMPT = """If the tool below is not listed yet, first call ToolSearch with query select:{tool}, which waits for the connector.
@@ -107,7 +115,7 @@ def sheet_read(rng):
 def read_once(rng):
     """Rows from one read-only tool call, parsed from the raw tool result in Claude's event stream."""
     r = subprocess.run([CLAUDE, '-p', READ_PROMPT.format(tool=READ_TOOL, sheet=SHEET_ID, rng=rng), '--allowedTools', f'ToolSearch,{READ_TOOL}',
-                        '--output-format', 'stream-json', '--verbose'], capture_output=True, text=True, timeout=600)
+                        '--output-format', 'stream-json', '--verbose', *bounded(6)], capture_output=True, text=True, timeout=600)
     if r.returncode != 0:
         raise ValueError('Sheet read failed')
     call_ids = set()
@@ -162,7 +170,7 @@ def match_rows(state, ids):
 
 
 def write_once(writes):
-    r = subprocess.run([CLAUDE, '-p', '--allowedTools', f'ToolSearch,{TOOL}', '--output-format', 'text'],
+    r = subprocess.run([CLAUDE, '-p', '--allowedTools', f'ToolSearch,{TOOL}', '--output-format', 'text', *bounded(len(writes) + 6)],
                        input=PROMPT + json.dumps(writes, ensure_ascii=False), capture_output=True, text=True, timeout=1500)
     if not (r.returncode == 0 and r.stdout.strip().endswith('DONE')):
         raise ValueError('write run did not report DONE')

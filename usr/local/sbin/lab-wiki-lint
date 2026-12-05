@@ -100,7 +100,10 @@ def compile_pass(dry):
         print('  ', p)
     if dry:
         return
-    res = subprocess.run(['claude', '-p', '--output-format', 'text'], input=prompt, text=True, capture_output=True, timeout=1800)
+    # MIG-013 budget: no tools, no MCP, 3 turns, USD cap, 30 min wall clock.
+    res = subprocess.run(['claude', '-p', '--output-format', 'text', '--max-turns', '3', '--permission-mode', 'dontAsk',
+                          '--strict-mcp-config', '--max-budget-usd', '5', '--no-session-persistence', '--tools', ''],
+                         input=prompt, text=True, capture_output=True, timeout=1800)
     if res.returncode != 0:
         sys.exit(f'claude failed: {res.stderr[-500:]}')
     print('wrote', save(f'wiki-compile-{TODAY}.md', f'# Wiki compile proposals {TODAY}\n\nFrom `lab-wiki-lint --compile` (Claude). Accept by applying to the pages; delete when done.\n\n' + res.stdout))

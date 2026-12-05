@@ -8,16 +8,22 @@ tail of /root/.claude/projects/-root/<sessionId>.jsonl, and the per-topic handof
   lab-threads             compact table (live sessions + handoffs)
   lab-threads --all       also sessions that ended in the last 24 h
   lab-threads --json      same data as JSON (for a unified Mac + r2 NEEDS_DAN digest)
+  lab-threads --dry-run   print the alert --notify would send now, as if nothing had been sent (no state change)
   lab-threads --notify    edge-triggered lab-notify alerts, state in /var/lib/lab-threads/alerted.json (cron, every 10 min)
 
-Alerts (each fires once when it becomes true, again only after it cleared):
-  perm     the session is waiting on a permission prompt (session file waitingFor)
-  limit    the log's latest API error is a usage / 5-hour limit
-  denied   the latest tool result was an auto-mode denial and nothing has happened for 2 minutes
-  cliff    idle 45-60 min (prompt cache expires at 60) with context > 100K tokens or an Opus model
-Read-only except the state file and lab-notify. Counts and names only, never message text.
+Alerts (2026-12-05 rev 2, Dan "Go matrix fix"): one Matrix message per run, only for new items. Each line names the
+thread (project thread title, else the first words of the task), links to it, says why it waits and gives one action.
+Each fires once when it becomes true, again only after it cleared (a new NEEDS_DAN ask counts as new).
+  perm     waiting on a permission prompt (session file waitingFor)            -> approve or deny in the thread
+  ask      idle and the last reply ends with State: NEEDS_DAN (...)             -> answer in the thread
+  denied   latest tool result was an auto-mode denial, then 2 min of nothing   -> say go ahead or skip
+  stuck    status busy but the log has not changed for 20 min                  -> open it; kill <pid> if frozen
+  cliff    idle 45-60 min, context > 100K, not DONE (cache expires at 60)      -> reply within 10 min or ignore
+  cold     idle > 60 min, context > 100K: batched "retire" line; a cold-only message at most every 2 h
+Not alerted (no action possible): usage limits, DONE threads, Opus alone. `limit` still shows in the table.
+Read-only except the state file and lab-notify. Message text sent: the thread title or first task words, and the NEEDS_DAN ask.
 """
-import glob, json, os, re, subprocess, sys, time
+import glob, json, os, re, subprocess, sys, time, zlib
 
 SESSIONS = '/root/.claude/sessions'
 PROJECTS = '/root/.claude/projects/-root'
@@ -25,7 +31,11 @@ HANDOFF = '/tank/studio-homelab/agent/state/handoff'
 STATE = '/var/lib/lab-threads/alerted.json'
 TAIL = 400_000
 STATE_RE = re.compile(r'^State: (NEEDS_DAN|BLOCKED|DONE)\b(.*)$', re.M)
-CLIFF_MIN, COLD_MIN, BIG_CTX = 45, 60, 100_000
+CLIFF_MIN, COLD_MIN, BIG_CTX, STUCK_MIN, COLD_EVERY_S = 45, 60, 100_000, 20, 7200
+HEAD = 300_000
+TITLE_RE = re.compile(r'"name":"mcp__hearthbot__rename_thread","input":\{"title":"((?:[^"\\\\]|\\\\.){1,120})"')
+NOTE_RE = re.compile(r'<note>\s*(.{10,6000}?)\s*</note>', re.S)
+THREAD_RE = re.compile(r'claude\.ai/code/project/(chan_[A-Za-z0-9]+)\?thread=(cmsg_[A-Za-z0-9]+)')
 
 
 def tail_lines(path, n=400_000):
@@ -85,6 +95,35 @@ def inspect_log(sid):
     return out
 
 
+def topic_and_link(sid, bridge):
+    """Thread title (last rename_thread) or first words of the coordinator task note, plus a claude.ai link."""
+    path = f'{PROJECTS}/{sid}.jsonl'
+    title = link = None
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(HEAD).decode('utf-8', 'replace')
+        whole = open(path, encoding='utf-8', errors='replace').read() if os.path.getsize(path) > HEAD else head
+    except OSError:
+        whole = head = ''
+    t = TITLE_RE.findall(whole)
+    if t:
+        title = json.loads(f'"{t[-1]}"')
+    else:
+        for n in NOTE_RE.findall(head):
+            n = json.loads(f'"{n}"') if '\\' in n else n
+            if "coordinator's words" in n:
+                continue
+            words = re.sub(r'\s+', ' ', re.sub(r'[`*<>]', '', n)).split()
+            title = ' '.join(words[:8]) + (' ...' if len(words) > 8 else '')
+            break
+    m = THREAD_RE.search(head)
+    if m:
+        link = f'https://claude.ai/code/project/{m.group(1)}?thread={m.group(2)}'
+    elif bridge:
+        link = f'https://claude.ai/code/{bridge}'
+    return title, link
+
+
 def alive(pid):
     return os.path.exists(f'/proc/{pid}')
 
@@ -124,13 +163,20 @@ def build(s, sid, live, now):
         flags.append('limit')
     if log['denied'] and (log['log_age_s'] or 0) > 120:
         flags.append('denied')
-    big = (log['ctx'] or 0) > BIG_CTX or 'opus' in (log['model'] or '')
-    if live and idle is not None and big and s.get('status') != 'busy':
-        if CLIFF_MIN <= idle < COLD_MIN:
+    big = (log['ctx'] or 0) > BIG_CTX
+    done = (log['state'] or '').startswith('DONE')
+    busy = s.get('status') == 'busy'
+    if live and busy and (log['log_age_s'] or 0) > STUCK_MIN * 60:
+        flags.append('stuck')
+    if live and not busy and (log['state'] or '').startswith('NEEDS_DAN'):
+        flags.append('ask')
+    if live and idle is not None and big and not busy:
+        if CLIFF_MIN <= idle < COLD_MIN and not done:
             flags.append('cliff')
         elif idle >= COLD_MIN:
             flags.append('cold')
-    return {'id': sid[:8], 'session_id': sid, 'name': s.get('name'), 'live': live, 'status': s.get('status') or ('ended' if not live else None),
+    title, link = topic_and_link(sid, s.get('bridgeSessionId')) if live else (None, None)
+    return {'id': sid[:8], 'session_id': sid, 'name': s.get('name'), 'title': title, 'link': link, 'pid': s.get('pid'), 'log_age_min': None if log['log_age_s'] is None else f"{log['log_age_s'] // 60} min", 'live': live, 'status': s.get('status') or ('ended' if not live else None),
             'waiting_for': s.get('waitingFor'), 'idle_min': idle, 'ctx': log['ctx'], 'model': log['model'], 'state': log['state'], 'flags': flags}
 
 
@@ -164,41 +210,83 @@ def table(rows, hs):
     return '\n'.join(lines)
 
 
-def notify(rows):
+def alert_line(fl, r):
+    who = f'{r["title"] or r["name"] or "unnamed"} ({r["id"]})'
+    where = r['link'] or f'tmux attach -t rc (session {r["id"]})'
+    idle = f'{r["idle_min"]:.0f} min' if r['idle_min'] is not None else '?'
+    ctx = f'{r["ctx"] // 1000}K' if r['ctx'] else '?'
+    ask = re.sub(r'^NEEDS_DAN\s*\(?|\)?\s*$', '', r['state'] or '')
+    return {
+        'perm': f'{who} is waiting on a permission prompt ({idle}).\n  Do: open {where} and approve or deny.',
+        'ask': f'{who} asks: {ask or "see last reply"}.\n  Do: answer in {where}',
+        'denied': f'{who} was blocked by auto mode and stopped ({idle}).\n  Do: open {where} and say go ahead, or tell it to skip.',
+        'stuck': f'{who} shows busy but has logged nothing for {(r.get("log_age_min") or idle)}.\n  Do: open {where}. If it is frozen: kill {r["pid"]}',
+        'cliff': f'{who} idle {idle} with {ctx} context, cache expires at 60 min.\n  Do: reply in {where} within 10 min if you still need it, otherwise ignore.',
+        'cold': f'retire {who}: idle {idle}, {ctx} context. kill {r["pid"]}',
+    }[fl]
+
+
+def notify(rows, dry=False):
     try:
-        old = set(json.load(open(STATE)))
+        st = json.load(open(STATE))
     except (OSError, ValueError):
-        old = set()
+        st = {}
+    if isinstance(st, list):  # rev 1 format
+        st = {'keys': st}
+    old, cold_sent = set(st.get('keys', [])), st.get('cold_sent', 0)
+    if dry:
+        old, cold_sent = set(), 0
     now_keys, fresh = set(), []
     for r in (x for x in rows if x['live']):
         for fl in r['flags']:
-            if fl in ('perm', 'limit', 'denied', 'cliff'):
-                key = f'{fl}:{r["session_id"]}'
-                now_keys.add(key)
-                if key not in old:
-                    fresh.append((fl, r))
-    os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    msgs = {'perm': 'waiting on a permission prompt', 'limit': 'hit a usage or 5-hour limit', 'denied': 'stopped after an auto-mode denial',
-            'cliff': 'idle near the 60 min cache cliff with a large context or Opus'}
-    if fresh:
-        body = '\n'.join(f'- {r["id"]} ({r["name"] or "unnamed"}): {msgs[fl]}; ctx {r["ctx"] // 1000 if r["ctx"] else "?"}K, idle {r["idle_min"]}m' for fl, r in fresh)
-        p = subprocess.run(['/usr/local/sbin/lab-notify', f'Claude threads: {len(fresh)} need a look'], input=body, text=True, capture_output=True)
+            if fl not in ('perm', 'ask', 'denied', 'stuck', 'cliff', 'cold'):
+                continue
+            key = f'{fl}:{r["session_id"]}' + (f':{zlib.crc32(r["state"].encode()):x}' if fl == 'ask' else '')
+            now_keys.add(key)
+            if key not in old:
+                fresh.append((fl, r, key))
+    order = ['perm', 'ask', 'denied', 'stuck', 'cliff', 'cold']
+    fresh.sort(key=lambda x: order.index(x[0]))
+    act = [x for x in fresh if x[0] != 'cold']
+    cold = [x for x in fresh if x[0] == 'cold']
+    if cold and not act and time.time() - cold_sent < COLD_EVERY_S:
+        now_keys -= {k for _, _, k in cold}  # hold until the next message or the 2 h digest
+        cold = []
+    send = act + cold
+    if send:
+        counts = {}
+        for fl, _, _ in act:
+            counts[fl] = counts.get(fl, 0) + 1
+        label = {'perm': 'needs approval', 'ask': 'has a question', 'denied': 'blocked', 'stuck': 'stuck', 'cliff': 'about to go cold'}
+        title = 'Claude threads: ' + (', '.join(f'{n} {label[f]}' for f, n in counts.items()) or f'{len(cold)} to retire')
+        body = '\n'.join(('- ' if fl != 'cold' else '') + alert_line(fl, r) for fl, r, _ in act)
+        if cold:
+            body += ('\n\n' if act else '') + 'Cold (over 60 min idle, over 100K context, cache gone; close unless you still need them):\n' + \
+                    '\n'.join('- ' + alert_line(fl, r) for fl, r, _ in cold)
+        if dry:
+            print(title + '\n' + body)
+            return send
+        p = subprocess.run(['/usr/local/sbin/lab-notify', title], input=body, text=True, capture_output=True)
         if p.returncode != 0:
             print('lab-notify failed:', p.stderr[:200], file=sys.stderr)
-            now_keys -= {f'{fl}:{r["session_id"]}' for fl, r in fresh}  # retry next run
-    json.dump(sorted(now_keys), open(STATE, 'w'))
-    return fresh
+            now_keys -= {k for _, _, k in send}  # retry next run
+        elif cold:
+            cold_sent = time.time()
+    if not dry:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        json.dump({'keys': sorted(now_keys), 'cold_sent': cold_sent}, open(STATE, 'w'))
+    return send
 
 
 def main():
     a = set(sys.argv[1:])
-    if a - {'--all', '--json', '--notify', '--help', '-h'} or a & {'--help', '-h'}:
+    if a - {'--all', '--json', '--notify', '--dry-run', '--help', '-h'} or a & {'--help', '-h'}:
         print(__doc__)
         return 0 if a & {'--help', '-h'} else 2
     rows = collect('--all' in a)
     hs = handoffs()
-    if '--notify' in a:
-        fresh = notify(rows)
+    if '--notify' in a or '--dry-run' in a:
+        fresh = notify(rows, dry='--dry-run' in a)
         print(f'{len(fresh)} new alert(s)')
         return 0
     if '--json' in a:

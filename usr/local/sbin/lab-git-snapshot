@@ -46,6 +46,10 @@ snapshot() {  # repo
   echo "$TS committed $repo"
 }
 
+# MIG-012: while an agent holds a live write lease on the docs repo, leave its half-done work alone (both repos: the lease covers /usr/local/sbin and /etc/cron.d too)
+lease_live() {
+  python3 -c 'import sys; sys.path.insert(0, "/tank/studio-homelab/agent/hooks"); import lease; l = lease.live_leases(); print(", ".join(x["task_id"] for x in l)); sys.exit(0 if l else 1)' 2>/dev/null
+}
+
 sync_host
-snapshot $DOCS
-snapshot $HOST
+if L=$(lease_live); then echo "$TS skipped: lease held ($L)"; else snapshot $DOCS; snapshot $HOST; fi

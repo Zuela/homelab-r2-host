@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""lab-threads (2026-12-05, Dan's Neon review directive). Pure Python, 0 LLM tokens.
+
+Shows every Claude session on r2: live ones from /root/.claude/sessions/*.json, context and model from the
+tail of /root/.claude/projects/-root/<sessionId>.jsonl, and the per-topic handoffs in
+/tank/studio-homelab/agent/state/handoff/*.md (their last `State:` line).
+
+  lab-threads             compact table (live sessions + handoffs)
+  lab-threads --all       also sessions that ended in the last 24 h
+  lab-threads --json      same data as JSON (for a unified Mac + r2 NEEDS_DAN digest)
+  lab-threads --notify    edge-triggered lab-notify alerts, state in /var/lib/lab-threads/alerted.json (cron, every 10 min)
+
+Alerts (each fires once when it becomes true, again only after it cleared):
+  perm     the session is waiting on a permission prompt (session file waitingFor)
+  limit    the log's latest API error is a usage / 5-hour limit
+  denied   the latest tool result was an auto-mode denial and nothing has happened for 2 minutes
+  cliff    idle 45-60 min (prompt cache expires at 60) with context > 100K tokens or an Opus model
+Read-only except the state file and lab-notify. Counts and names only, never message text.
+"""
+import glob, json, os, re, subprocess, sys, time
+
+SESSIONS = '/root/.claude/sessions'
+PROJECTS = '/root/.claude/projects/-root'
+HANDOFF = '/tank/studio-homelab/agent/state/handoff'
+STATE = '/var/lib/lab-threads/alerted.json'
+TAIL = 400_000
+STATE_RE = re.compile(r'^State: (NEEDS_DAN|BLOCKED|DONE)\b(.*)$', re.M)
+CLIFF_MIN, COLD_MIN, BIG_CTX = 45, 60, 100_000
+
+
+def tail_lines(path, n=400_000):
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - n))
+            data = f.read().decode('utf-8', 'replace')
+    except OSError:
+        return []
+    lines = data.splitlines()
+    return lines[1:] if size > n else lines
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    return ' '.join(b.get('text', '') for b in content if isinstance(b, dict) and b.get('type') == 'text')
+
+
+def inspect_log(sid):
+    """Context tokens, model, last State line, and error flags from the tail of a session log."""
+    path = f'{PROJECTS}/{sid}.jsonl'
+    out = {'ctx': None, 'model': None, 'state': None, 'limit': False, 'denied': False, 'log_age_s': None}
+    if not os.path.exists(path):
+        return out
+    out['log_age_s'] = int(time.time() - os.path.getmtime(path))
+    last_result_denied = None
+    for line in tail_lines(path, TAIL):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        m = d.get('message') or {}
+        t = d.get('type')
+        if t == 'assistant':
+            last_result_denied = None
+            u = m.get('usage') or {}
+            if u.get('cache_read_input_tokens') is not None or u.get('input_tokens') is not None:
+                out['ctx'] = (u.get('input_tokens') or 0) + (u.get('cache_read_input_tokens') or 0) + (u.get('cache_creation_input_tokens') or 0)
+                out['model'] = m.get('model') or out['model']
+            if d.get('isApiErrorMessage'):
+                out['limit'] = bool(re.search(r'limit', text_of(m.get('content', '')), re.I))
+            else:
+                out['limit'] = False
+                hit = STATE_RE.findall(text_of(m.get('content', '')))
+                if hit:
+                    out['state'] = f'{hit[-1][0]}{hit[-1][1]}'.strip()
+        elif t == 'user' and isinstance(m.get('content'), list):
+            for b in m['content']:
+                if isinstance(b, dict) and b.get('type') == 'tool_result':
+                    c = b.get('content')
+                    s = c if isinstance(c, str) else ' '.join(x.get('text', '') for x in c if isinstance(x, dict)) if isinstance(c, list) else ''
+                    last_result_denied = 'denied by the Claude Code auto mode classifier' in s[:300]
+    out['denied'] = bool(last_result_denied)
+    return out
+
+
+def alive(pid):
+    return os.path.exists(f'/proc/{pid}')
+
+
+def collect(include_ended=False):
+    now = time.time()
+    rows, seen = [], set()
+    for f in sorted(glob.glob(f'{SESSIONS}/*.json')):
+        try:
+            s = json.load(open(f))
+        except (OSError, ValueError):
+            continue
+        sid = s.get('sessionId')
+        if not sid or not alive(s.get('pid', 0)):
+            continue
+        seen.add(sid)
+        rows.append(build(s, sid, True, now))
+    if include_ended:
+        for f in glob.glob(f'{PROJECTS}/*.jsonl'):
+            sid = os.path.basename(f)[:-6]
+            if sid not in seen and now - os.path.getmtime(f) < 86400:
+                rows.append(build({}, sid, False, now))
+    rows.sort(key=lambda r: (not r['live'], r['idle_min'] if r['idle_min'] is not None else 1e9))
+    return rows
+
+
+def build(s, sid, live, now):
+    log = inspect_log(sid)
+    idle = None
+    ts = [x for x in (log['log_age_s'], int(now - s['statusUpdatedAt'] / 1000) if s.get('statusUpdatedAt') else None) if x is not None]
+    if ts:
+        idle = round(min(ts) / 60, 1)
+    flags = []
+    if s.get('waitingFor'):
+        flags.append('perm' if 'permission' in str(s['waitingFor']).lower() else 'waiting')
+    if log['limit']:
+        flags.append('limit')
+    if log['denied'] and (log['log_age_s'] or 0) > 120:
+        flags.append('denied')
+    big = (log['ctx'] or 0) > BIG_CTX or 'opus' in (log['model'] or '')
+    if live and idle is not None and big and s.get('status') != 'busy':
+        if CLIFF_MIN <= idle < COLD_MIN:
+            flags.append('cliff')
+        elif idle >= COLD_MIN:
+            flags.append('cold')
+    return {'id': sid[:8], 'session_id': sid, 'name': s.get('name'), 'live': live, 'status': s.get('status') or ('ended' if not live else None),
+            'waiting_for': s.get('waitingFor'), 'idle_min': idle, 'ctx': log['ctx'], 'model': log['model'], 'state': log['state'], 'flags': flags}
+
+
+def handoffs():
+    out = []
+    for f in sorted(glob.glob(f'{HANDOFF}/*.md')):
+        try:
+            txt = open(f).read()
+        except OSError:
+            continue
+        hit = STATE_RE.findall(txt)
+        out.append({'topic': os.path.basename(f)[:-3], 'state': f'{hit[-1][0]}{hit[-1][1]}'.strip() if hit else None,
+                    'age_h': round((time.time() - os.path.getmtime(f)) / 3600, 1)})
+    return out
+
+
+def table(rows, hs):
+    def k(n):
+        return '-' if n is None else f'{n/1000:.0f}K'
+    def short(model):
+        return '-' if not model else re.sub(r'^claude-', '', model)[:14]
+    lines = [f'{"ID":9}{"STATUS":8}{"IDLE":>7} {"CTX":>5}  {"MODEL":15}{"FLAGS":13}STATE']
+    for r in rows:
+        idle = '-' if r['idle_min'] is None else f"{r['idle_min']:.0f}m"
+        lines.append(f'{r["id"]:9}{(r["status"] or "-"):8}{idle:>7} {k(r["ctx"]):>5}  {short(r["model"]):15}{",".join(r["flags"]) or "-":13}{r["state"] or "-"}')
+    if not rows:
+        lines.append('(no live sessions)')
+    if hs:
+        lines += ['', f'{"HANDOFF":28}{"AGE":>7}  STATE']
+        lines += [f'{h["topic"][:27]:28}{h["age_h"]:>6}h  {h["state"] or "-"}' for h in hs]
+    return '\n'.join(lines)
+
+
+def notify(rows):
+    try:
+        old = set(json.load(open(STATE)))
+    except (OSError, ValueError):
+        old = set()
+    now_keys, fresh = set(), []
+    for r in (x for x in rows if x['live']):
+        for fl in r['flags']:
+            if fl in ('perm', 'limit', 'denied', 'cliff'):
+                key = f'{fl}:{r["session_id"]}'
+                now_keys.add(key)
+                if key not in old:
+                    fresh.append((fl, r))
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    msgs = {'perm': 'waiting on a permission prompt', 'limit': 'hit a usage or 5-hour limit', 'denied': 'stopped after an auto-mode denial',
+            'cliff': 'idle near the 60 min cache cliff with a large context or Opus'}
+    if fresh:
+        body = '\n'.join(f'- {r["id"]} ({r["name"] or "unnamed"}): {msgs[fl]}; ctx {r["ctx"] // 1000 if r["ctx"] else "?"}K, idle {r["idle_min"]}m' for fl, r in fresh)
+        p = subprocess.run(['/usr/local/sbin/lab-notify', f'Claude threads: {len(fresh)} need a look'], input=body, text=True, capture_output=True)
+        if p.returncode != 0:
+            print('lab-notify failed:', p.stderr[:200], file=sys.stderr)
+            now_keys -= {f'{fl}:{r["session_id"]}' for fl, r in fresh}  # retry next run
+    json.dump(sorted(now_keys), open(STATE, 'w'))
+    return fresh
+
+
+def main():
+    a = set(sys.argv[1:])
+    if a - {'--all', '--json', '--notify', '--help', '-h'} or a & {'--help', '-h'}:
+        print(__doc__)
+        return 0 if a & {'--help', '-h'} else 2
+    rows = collect('--all' in a)
+    hs = handoffs()
+    if '--notify' in a:
+        fresh = notify(rows)
+        print(f'{len(fresh)} new alert(s)')
+        return 0
+    if '--json' in a:
+        print(json.dumps({'host': 'r2', 'generated': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'sessions': rows, 'handoffs': hs,
+                          'needs_dan': [{'id': r['id'], 'state': r['state']} for r in rows if (r['state'] or '').startswith('NEEDS_DAN')]
+                                       + [{'topic': h['topic'], 'state': h['state']} for h in hs if (h['state'] or '').startswith('NEEDS_DAN')]}, indent=1))
+        return 0
+    print(table(rows, hs))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

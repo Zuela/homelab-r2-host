@@ -1,0 +1,1 @@
+*/10 * * * * root /usr/local/sbin/lab-threads --notify >/dev/null 2>&1

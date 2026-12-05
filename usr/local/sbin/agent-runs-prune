@@ -1,0 +1,16 @@
+#!/bin/bash
+# Prune agent run folders older than 30 days (MIG-011). runs/ is gitignored scratch.
+# A run folder with a KEEP file inside is never pruned (for example the raw baseline).
+# Usage: agent-runs-prune [--dry-run] [days]
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RUNS=${AGENT_RUNS_DIR:-/tank/studio-homelab/agent/runs}
+DRY=0; [[ "${1:-}" == "--dry-run" ]] && { DRY=1; shift; }
+DAYS=${1:-30}
+n=0
+while IFS= read -r -d '' d; do
+  [[ -e "$d/KEEP" ]] && continue
+  n=$((n+1))
+  if (( DRY )); then echo "would remove $d"; else rm -rf -- "$d"; fi
+done < <(find "$RUNS" -mindepth 1 -maxdepth 1 -type d -mtime +"$DAYS" -print0)
+echo "$(date -u +%FT%TZ) agent-runs-prune dry_run=$DRY days=$DAYS removed=$n"

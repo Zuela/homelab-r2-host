@@ -11,14 +11,30 @@
 #   ComfyUI queue busy while in llm   -> gen (auto)
 #   gen and ComfyUI queue empty for IDLE_SECS (900) -> llm (auto, also after a manual gpu-gen)
 #   gpu-arbiter set gen|llm [--force]  (gpu-gen / gpu-llm wrappers in /usr/local/bin)
+# Intake handoff: see the INTAKE block below (Matrix ping, snooze file, Ollama-priority window, queue preserved).
 # Usage: gpu-arbiter daemon | set gen|llm [--force] | status
 set -u
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-DIR=/var/lib/gpu-mode
-PAUSE_FLAG=/var/lib/lab-healthcheck/ollama-paused
+DIR=${GPU_ARBITER_DIR:-/var/lib/gpu-mode}
+PAUSE_FLAG=${GPU_ARBITER_PAUSE_FLAG:-/var/lib/lab-healthcheck/ollama-paused}
 OLLAMA_CT=202
-COMFY_URL=http://192.168.4.41:8188
+COMFY_URL=${GPU_ARBITER_COMFY_URL:-http://192.168.4.41:8188}
 KUMA_IP=192.168.4.30
+# Intake handoff (2026-12-05, Dan): when intake-capture (CT218) is waiting on gen mode, ping Matrix with the ComfyUI
+# queue; inside the no-ComfyUI window (00:00-09:00 America/New_York) and unless snoozed, hand the GPU to Ollama:
+# wait for the running ComfyUI job, move queue_pending to a file (never "clear"), switch to llm, notify, and when
+# intake-capture ends re-submit the saved jobs (new prompt ids) and let the normal logic return to gen.
+#   snooze: /var/lib/gpu-mode/intake-snooze-until holds a date ("2026-12-06 09:00" ET, or epoch); future = no ping, no handoff.
+INTAKE_CT=218
+INTAKE_UNIT=intake-capture.service
+SNOOZE_FILE=$DIR/intake-snooze-until
+HANDOFF_STATE=$DIR/handoff-state          # "wait|active <start epoch>"
+PENDING_FILE=$DIR/handoff-pending.json    # saved ComfyUI jobs, deleted only after a successful re-submit
+PING_FLAG=$DIR/intake-ping-sent
+WINDOW_TZ=America/New_York
+WINDOW_START=${GPU_ARBITER_WINDOW_START:-0}
+WINDOW_END=${GPU_ARBITER_WINDOW_END:-9}
+HANDOFF_CAP=${GPU_ARBITER_HANDOFF_CAP:-21600}   # 6 h, same as intake-capture TimeoutStartSec
 IDLE_SECS=${GPU_ARBITER_IDLE_SECS:-900}
 POLL=2
 RULE=(OLLAMA-API -p tcp ! -s "$KUMA_IP/32" -m comment --comment gpu-arbiter-gen -j REJECT --reject-with tcp-reset)
@@ -35,6 +51,88 @@ try:
 except Exception:
  print(-1)'
 }
+
+comfy_counts() {  # "running pending", or "-1 -1" if unreachable
+  curl -s -m 3 "$COMFY_URL/queue" 2>/dev/null | python3 -c 'import json,sys
+try:
+ d=json.load(sys.stdin); print(len(d.get("queue_running",[])), len(d.get("queue_pending",[])))
+except Exception:
+ print("-1 -1")'
+}
+
+# Save pending ComfyUI jobs to PENDING_FILE (merged by prompt_id, written and fsynced first), then delete them
+# from the ComfyUI queue. The running job is untouched. Prints how many were saved in total.
+comfy_save_pending() {
+  COMFY_URL="$COMFY_URL" PENDING_FILE="$PENDING_FILE" python3 - <<'PY'
+import json, os, urllib.request
+url, path = os.environ["COMFY_URL"], os.environ["PENDING_FILE"]
+def call(p, data=None):
+    req = urllib.request.Request(url + p, data=None if data is None else json.dumps(data).encode(),
+                                 headers={"Content-Type": "application/json"})
+    return urllib.request.urlopen(req, timeout=10).read()
+try:
+    saved = json.load(open(path))
+except Exception:
+    saved = []
+try:
+    pend = json.loads(call("/queue")).get("queue_pending", [])
+except Exception:
+    print(len(saved)); raise SystemExit(0)
+have = {j["prompt_id"] for j in saved}
+for p in pend:  # [number, prompt_id, prompt, extra_data, outputs_to_execute]
+    if p[1] not in have:
+        saved.append({"number": p[0], "prompt_id": p[1], "prompt": p[2], "extra_data": p[3] if len(p) > 3 else {}})
+if pend:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(saved, f); f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, path)
+    try:
+        call("/queue", {"delete": [p[1] for p in pend]})
+    except Exception:
+        pass
+print(len(saved))
+PY
+}
+
+# Re-submit saved jobs in their old order. Keeps in PENDING_FILE only the ones that failed. Prints "ok fail".
+comfy_restore_pending() {
+  COMFY_URL="$COMFY_URL" PENDING_FILE="$PENDING_FILE" python3 - <<'PY'
+import json, os, urllib.request
+url, path = os.environ["COMFY_URL"], os.environ["PENDING_FILE"]
+try:
+    saved = json.load(open(path))
+except Exception:
+    print("0 0"); raise SystemExit(0)
+ok, left = 0, []
+for j in sorted(saved, key=lambda j: j["number"]):
+    body = json.dumps({"prompt": j["prompt"], "extra_data": j.get("extra_data", {}), "client_id": "gpu-arbiter"}).encode()
+    try:
+        urllib.request.urlopen(urllib.request.Request(url + "/prompt", data=body,
+                               headers={"Content-Type": "application/json"}), timeout=15).read()
+        ok += 1
+    except Exception:
+        left.append(j)
+if left:
+    json.dump(left, open(path, "w"))
+else:
+    os.remove(path)
+print(ok, len(left))
+PY
+}
+
+notify() { timeout 30 lab-notify "$1" <<<"$2" >/dev/null 2>&1 || log "lab-notify failed: $1"; }
+
+intake_active() { case "$(pct exec $INTAKE_CT -- systemctl is-active $INTAKE_UNIT 2>/dev/null)" in active|activating) return 0 ;; *) return 1 ;; esac; }
+
+snoozed() {  # snooze file holds an epoch or a date in WINDOW_TZ; future = snoozed
+  local v t; v=$(cat "$SNOOZE_FILE" 2>/dev/null) || return 1
+  [ -n "$v" ] || return 1
+  case "$v" in *[!0-9]*) t=$(TZ=$WINDOW_TZ date -d "$v" +%s 2>/dev/null) || return 1 ;; *) t=$v ;; esac
+  [ "$t" -gt "$(now)" ]
+}
+
+in_window() { local h; h=$(TZ=$WINDOW_TZ date +%-H); [ "$h" -ge "$WINDOW_START" ] && [ "$h" -lt "$WINDOW_END" ]; }
 
 comfy_free() { curl -s -m 10 -X POST "$COMFY_URL/free" -H 'Content-Type: application/json' \
   -d '{"unload_models":true,"free_memory":true}' >/dev/null 2>&1 || true; }
@@ -76,16 +174,70 @@ enter_llm() {
   log "mode=llm ($1) vram: $(vram)"
 }
 
+hstate=""; hstart=0; last_intake_check=0
+hs_save() { if [ -n "$hstate" ]; then echo "$hstate $hstart" > "$HANDOFF_STATE"; else rm -f "$HANDOFF_STATE"; fi; }
+
+handoff_finish() {  # reason: re-submit saved jobs, clear state; the main loop sends the GPU back to gen if jobs are queued
+  local res
+  res=$(comfy_restore_pending)
+  log "handoff end ($1): re-submitted/failed = $res"
+  notify "GPU: intake-capture handoff finished" "Reason: $1. ComfyUI jobs re-submitted: ${res% *}, failed: ${res#* } (a failed job stays in $PENDING_FILE). ComfyUI takes the GPU back when its queue has work."
+  hstate=""; hstart=0; hs_save; rm -f "$PING_FLAG"
+}
+
+# Called every loop pass; returns 0 when it handled this pass (hstate=active), 1 to run the normal switching logic.
+handoff_tick() {
+  local mode=$1 t R P n
+  t=$(now)
+  if [ "$hstate" = active ]; then
+    if ! intake_active; then handoff_finish "intake-capture finished"; return 1; fi
+    if [ $((t - hstart)) -ge "$HANDOFF_CAP" ]; then handoff_finish "cap ${HANDOFF_CAP}s reached"; return 1; fi
+    read -r R P <<<"$(comfy_counts)"
+    [ "${P:-0}" -gt 0 ] 2>/dev/null && comfy_save_pending >/dev/null   # keep ComfyUI from starting jobs under Ollama
+    return 0
+  fi
+  [ $((t - last_intake_check)) -ge 15 ] || [ "$hstate" = wait ] || return 1
+  last_intake_check=$t
+  if [ "$mode" != gen ] && [ "$hstate" != wait ]; then rm -f "$PING_FLAG"; return 1; fi
+  if ! intake_active; then
+    rm -f "$PING_FLAG"
+    [ "$hstate" = wait ] && handoff_finish "intake-capture stopped before the handoff"
+    return 1
+  fi
+  snoozed && return 1
+  read -r R P <<<"$(comfy_counts)"
+  if [ ! -f "$PING_FLAG" ]; then
+    touch "$PING_FLAG"
+    if in_window; then msg="Handoff starts after the running ComfyUI job ends; queued jobs are saved and re-submitted afterwards."
+    else msg="Outside the ${WINDOW_START}:00-${WINDOW_END}:00 ET window, so no handoff; it keeps waiting for the GPU."; fi
+    notify "GPU: intake-capture waiting on gen mode" "ComfyUI queue: running ${R}, pending ${P}. $msg Snooze: echo '2026-12-06 09:00' > $SNOOZE_FILE (ET)"
+    log "intake waiting, comfy running=$R pending=$P"
+  fi
+  in_window || return 1
+  if [ "$hstate" != wait ]; then hstate=wait; hstart=$t; hs_save; log "handoff: waiting for running ComfyUI job"; fi
+  n=$(comfy_save_pending)
+  if [ "${R:-0}" -le 0 ] 2>/dev/null; then   # nothing running (or ComfyUI unreachable)
+    enter_llm "intake handoff"; hstate=active; hstart=$t; hs_save
+    notify "GPU: intake-capture handoff started" "Switched to llm. Saved ComfyUI jobs: ${n}. They are re-submitted when intake-capture ends (cap ${HANDOFF_CAP}s)."
+    return 0
+  fi
+  [ $((t - hstart)) -ge "$HANDOFF_CAP" ] && { handoff_finish "cap reached while waiting"; return 1; }
+  return 0
+}
+
 daemon() {
   local mode req busy last_busy t last_enforce=0
   mode=$(cat "$DIR/mode" 2>/dev/null || echo llm)
   [ "$mode" = gen ] || mode=llm
   log "start, idle return ${IDLE_SECS}s, reconciling mode=$mode"
   if [ "$mode" = gen ]; then enter_gen "daemon start"; else enter_llm "daemon start"; fi
+  hstate=""; hstart=0; [ -f "$HANDOFF_STATE" ] && read -r hstate hstart < "$HANDOFF_STATE"
+  case "$hstate" in wait|active) log "resuming handoff state=$hstate" ;; *) hstate=""; hstart=0 ;; esac
   last_busy=$(now)
   while true; do
     if [ -f "$DIR/request" ]; then
       req=$(cat "$DIR/request")
+      [ -n "$hstate" ] && handoff_finish "manual request $req"
       case "$req" in
         gen) enter_gen manual; mode=gen; last_busy=$(now) ;;
         llm-force) curl -s -m 5 -X POST "$COMFY_URL/queue" -H 'Content-Type: application/json' -d '{"clear":true}' >/dev/null 2>&1
@@ -95,9 +247,13 @@ daemon() {
       esac
       rm -f "$DIR/request"   # removed after the switch so `set` returns once it is applied
     fi
+    skipsw=0; handoff_tick "$mode" && skipsw=1
+    mode=$(cat "$DIR/mode" 2>/dev/null || echo "$mode")
     busy=$(comfy_busy)
     t=$(now)
-    if [ "$busy" -gt 0 ] 2>/dev/null; then
+    if [ "$skipsw" = 1 ]; then
+      last_busy=$t   # handoff in progress: no auto gen/llm switching
+    elif [ "$busy" -gt 0 ] 2>/dev/null; then
       last_busy=$t
       if [ "$mode" = llm ]; then log "comfy queue $busy"; enter_gen "auto: comfy queue busy"; mode=gen; fi
     elif [ "$mode" = gen ] && [ $((t - last_busy)) -ge "$IDLE_SECS" ]; then
@@ -125,6 +281,9 @@ status() {
     echo "auto return to llm in $(( (IDLE_SECS - ($(now) - lb)) / 60 + 1 )) min (after ${IDLE_SECS}s with comfy idle)"
   fi
   block_present && echo "ollama: callers blocked (gen)" || echo "ollama: open"
+  [ -f "$HANDOFF_STATE" ] && echo "intake handoff: $(cat "$HANDOFF_STATE") (state, start epoch); saved jobs: $(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))))' "$PENDING_FILE" 2>/dev/null || echo 0)"
+  snoozed && echo "intake snoozed until: $(cat "$SNOOZE_FILE")"
+  echo "intake window: ${WINDOW_START}:00-${WINDOW_END}:00 ${WINDOW_TZ}, in window now: $(in_window && echo yes || echo no)"
   echo "vram used, free: $(vram)"
 }
 

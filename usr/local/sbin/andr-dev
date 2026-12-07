@@ -1,0 +1,15 @@
+#!/bin/bash
+# andr-dev [BRANCH]: refresh the standing dev instance (db andr_dev, app andr-review-app-dev, DEV banner).
+# Restores andr_dev from the newest backup, migrates, runs the app from BRANCH (default main). Never touches live.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+BR="${1:-main}"; SRC=/tank/andr/andr-data; PORT=8094
+D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
+if [ -d "/root/work-dev/.git" ] && git -C /root/work-dev rev-parse --verify -q "$BR" >/dev/null; then REPO=/root/work-dev; else REPO=$SRC; fi
+git -C "$REPO" archive "$BR" | tar x -C "$D"
+andr-copy dev --fresh --port $PORT --repo "$D"
+pct exec 221 -- bash -c "cd /root/stage-0067; grep -q '^ENV_LABEL=' review-app-dev.env || echo 'ENV_LABEL=DEV' >> review-app-dev.env
+docker rm -f andr-review-app-dev >/dev/null
+docker create --name andr-review-app-dev -p 127.0.0.1:$PORT:8080 --env-file review-app-dev.env andr-review-app:dev >/dev/null
+docker network connect andr-review-net andr-review-app-dev; docker start andr-review-app-dev >/dev/null; sleep 6
+echo \"dev app from $BR: \$(curl -s http://127.0.0.1:$PORT/healthz)\""

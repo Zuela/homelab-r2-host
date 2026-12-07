@@ -1,0 +1,3 @@
+# Nightly refresh of the dev instance from the newest backup, on main (Dan 7 Dec)
+PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+30 5 * * * root andr-dev main >> /var/log/andr-dev.log 2>&1

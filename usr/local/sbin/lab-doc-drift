@@ -4,7 +4,7 @@
 copy of the homelab doc says it is historical.
 
   lab-doc-drift          run checks, write ops/DOC-DRIFT.md + /var/lib/homelab-status/doc-drift.json,
-                         alert through lab-notify only when the set of findings changes
+                         alert (silent m.notice) only for findings seen on two hourly runs in a row
   lab-doc-drift --print  run checks and print, write and alert nothing
 
 Checks:
@@ -27,6 +27,7 @@ IPPLAN = f'{OPS}/IP-PLAN.md'
 REPORT_MD = f'{OPS}/DOC-DRIFT.md'
 REPORT_JSON = '/var/lib/homelab-status/doc-drift.json'
 STATE = '/var/lib/lab-doc-drift/last'
+SEEN = '/var/lib/lab-doc-drift/seen'
 IGNORE = '/etc/lab-doc-drift.ignore'
 VAULT = '/home/obsidian/vaults/zueyrebro'
 # Known copies of the homelab doc that must say they are historical.
@@ -219,14 +220,26 @@ def main():
     with open(REPORT_JSON, 'w') as f:
         json.dump({'checked': now, 'canonical': ARCH, 'drift': drift, 'info': info}, f, indent=1)
 
-    keys = '\n'.join(sorted(f['key'] for f in drift))
+    # 2026-12-07 (Dan): alert only on findings seen on two runs in a row (a thread usually fixes its own drift
+    # within the hour), as a silent m.notice; open findings are also listed in the 09:00 briefing.
+    # STATE = keys already alerted, SEEN = keys found on the previous run.
+    cur = {f['key'] for f in drift}
+    alerted = set((read(STATE) or '').split())
+    prev = set((read(SEEN) or '').split())
+    new = (cur & prev) - alerted
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    if keys != (read(STATE) or '').strip():
-        msg = (f'{len(drift)} doc drift finding(s) vs live r2:\n' + '\n'.join(lines) if drift
-               else 'ARCHITECTURE.md matches r2 again.')
-        subprocess.run(['lab-notify', 'Homelab doc drift'], input=msg + f'\nReport: {REPORT_MD}', text=True)
-        with open(STATE, 'w') as f:
-            f.write(keys + '\n')
+    if new:
+        persist = [f'- {f["text"]} [{f["key"]}]' for f in drift if f['key'] in cur & prev]
+        msg = (f'{len(persist)} doc drift finding(s) still open after an hour:\n' + '\n'.join(persist) +
+               '\nFix: update ARCHITECTURE.md to match r2, or add the key to /etc/lab-doc-drift.ignore.')
+        subprocess.run(['lab-notify', '--level', 'normal', 'Homelab doc drift'], input=msg + f'\nReport: {REPORT_MD}', text=True)
+    elif alerted and not cur:
+        subprocess.run(['lab-notify', '--level', 'normal', 'Homelab doc drift'],
+                       input=f'ARCHITECTURE.md matches r2 again.\nReport: {REPORT_MD}', text=True)
+    with open(STATE, 'w') as f:
+        f.write('\n'.join(sorted((alerted & cur) | new)) + '\n')
+    with open(SEEN, 'w') as f:
+        f.write('\n'.join(sorted(cur)) + '\n')
     print(f'{now} drift={len(drift)} info={len(info)}')
 
 

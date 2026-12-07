@@ -2,21 +2,41 @@
 """Send one alert to the Matrix homelab-alerts room, plain text, with a title line (Dan 2026-11-02). Usage: lab-notify [--fix ACTION] TITLE < message.
 Joins the room if it has been invited. Falls back to ntfy if Matrix fails, so an alert is never dropped.
 --fix ACTION (2026-12-04, ops/LAB-FIX.md): adds the job's log tail, a dry run and a 👍-to-fix line, and records the offer
-so lab-fix-matrixd runs that allow-listed action when Dan reacts. Every Matrix alert is recorded so thread questions get context."""
+so lab-fix-matrixd runs that allow-listed action when Dan reacts. Every Matrix alert is recorded so thread questions get context.
+--level urgent|critical|normal|digest (2026-12-07, Dan): see /usr/local/lib/lab-notify/alert_policy.py. Without it the title rules
+decide; unknown titles are urgent. urgent = m.text mentioning Dan (pushes), normal = m.notice (silent), digest = 09:00 briefing only.
+Repeats within 26 h and non-critical alerts in quiet hours (22:00 to 07:00) are posted silently. --dry-run prints the decision only."""
 import json, subprocess, sys, time
 from html import escape
-sys.path[:0] = ['/usr/local/sbin', '/usr/local/lib/andr', '/usr/local/lib/lab-fix']
+sys.path[:0] = ['/usr/local/sbin', '/usr/local/lib/andr', '/usr/local/lib/lab-fix', '/usr/local/lib/lab-notify']
 from matrix_client_simple import MatrixClient
 from matrix_format import render
 import lab_fix
+import alert_policy
 
 args = sys.argv[1:]
-action = None
-if len(args) >= 2 and args[0] == '--fix':
-    action, args = args[1], args[2:]
-    if action not in lab_fix.ACTIONS:
-        action = None  # unknown action: still send the alert, just without an offer
+action, level, dry = None, None, False
+while args and args[0].startswith('--'):
+    if args[0] == '--fix' and len(args) >= 2:
+        action, args = args[1], args[2:]
+        if action not in lab_fix.ACTIONS:
+            action = None  # unknown action: still send the alert, just without an offer
+    elif args[0] == '--level' and len(args) >= 2:
+        level, args = args[1], args[2:]
+        if level not in ('urgent', 'critical', 'normal', 'digest'):
+            level = None
+    elif args[0] == '--dry-run':
+        dry, args = True, args[1:]
+    else:
+        break
 title, msg = args[0], sys.stdin.read().strip()
+decision = alert_policy.decide(title, msg, level=level, dry=dry)
+if dry:
+    print(json.dumps(decision))
+    sys.exit(0)
+if not decision['post']:
+    print(f'held for the 09:00 briefing ({decision["reason"]})')
+    sys.exit(0)
 text, html = f'{title}\n{msg}', render(title, msg)
 if action:
     tail, dry = lab_fix.log_tail(action), lab_fix.dry_run(action)
@@ -35,8 +55,11 @@ try:
         c.join(room)
     except Exception:
         pass
-    r = c.send_text(room, text, html=html)
-    print('sent to Matrix')
+    mentions = None
+    if decision['mention']:
+        text, html, mentions = alert_policy.mention_parts(text, html)
+    r = c.send_text(room, text, html=html, msgtype=decision['msgtype'], mentions=mentions)
+    print(f'sent to Matrix as {decision["level"]} ({decision["reason"]})')
     try:
         if r.get('event_id'):
             lab_fix.save_offer(r['event_id'], action, title, text)
@@ -44,5 +67,5 @@ try:
         print(f'offer not recorded: {str(e)[:120]}')
 except Exception as e:
     print(f'Matrix failed: {str(e)[:160]}, using ntfy')
-    fallback = '. /root/.creds/ntfy; curl -fsS -m 10 -H "Authorization: Bearer $(cat "$NTFY_TOKEN_FILE")" -H "Title: $1" --data-binary @- "$NTFY_BASE_URL/homelab-alerts" >/dev/null'
-    sys.exit(subprocess.run(['bash', '-c', fallback, '_', title], input=msg, text=True).returncode)
+    fallback = '. /root/.creds/ntfy; curl -fsS -m 10 -H "Authorization: Bearer $(cat "$NTFY_TOKEN_FILE")" -H "Title: $1" -H "Tags: level-$2" --data-binary @- "$NTFY_BASE_URL/homelab-alerts" >/dev/null'
+    sys.exit(subprocess.run(['bash', '-c', fallback, '_', title, decision['level']], input=msg, text=True).returncode)

@@ -195,8 +195,12 @@ class MatrixClient:
             body=content,
         )
 
-    def send_text(self, room_id: str, text: str, thread_root: str | None = None, html: str | None = None) -> dict:
-        content = {"msgtype": "m.text", "body": text}
+    def send_text(self, room_id: str, text: str, thread_root: str | None = None, html: str | None = None,
+                  msgtype: str = "m.text", mentions: dict | None = None) -> dict:
+        # msgtype m.notice never pushes; mentions={"user_ids": [...]} highlights (2026-12-07 alert levels)
+        content = {"msgtype": msgtype, "body": text}
+        if mentions is not None:
+            content["m.mentions"] = mentions
         if html is not None:
             content["format"] = "org.matrix.custom.html"
             content["formatted_body"] = html

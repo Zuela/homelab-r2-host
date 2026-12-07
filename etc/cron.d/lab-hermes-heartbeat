@@ -1,0 +1,2 @@
+# Kuma push heartbeat for Hermes (CT212), see /usr/local/sbin/lab-hermes-heartbeat (2026-12-07)
+* * * * * root /usr/local/sbin/lab-hermes-heartbeat >/dev/null 2>&1

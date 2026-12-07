@@ -1,0 +1,2 @@
+# 09:00 lab briefing: digest of ongoing issues, overnight holds, resource cards, idle threads -> n8n webhook lab-briefing (2026-12-07)
+0 9 * * * root /usr/local/sbin/lab-briefing-digest >> /var/log/lab-briefing-digest.log 2>&1

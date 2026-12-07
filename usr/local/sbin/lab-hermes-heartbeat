@@ -1,0 +1,9 @@
+#!/bin/bash
+# lab-hermes-heartbeat (2026-12-07, Dan approved fixing the stale Kuma Hermes monitor).
+# Hermes has no network port since MIG-014 (webhook 8644 off, 2026-12-05), so Kuma monitor 22 is a push monitor:
+# this pushes "up" every minute while hermes-gateway-4d90336d is active in CT212. No push for 3 min = Kuma DOWN.
+UNIT=hermes-gateway-4d90336d
+TOKEN=$(cat /root/.creds/kuma-hermes-push-token) || exit 1
+state=$(pct exec 212 -- systemctl is-active "$UNIT" 2>/dev/null)
+[ "$state" = active ] || exit 0
+curl -fsS -m 10 -o /dev/null "http://192.168.4.30:3001/api/push/$TOKEN?status=up&msg=$UNIT%20active&ping="

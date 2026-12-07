@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""lab-briefing-digest (2026-12-07, Dan approved quieter Matrix alerts, ops/DECISIONS.md).
+Builds the "what needs you" part of the 09:00 lab briefing and sends it to the n8n webhook lab-briefing (CT213),
+which adds its service checks and posts to #homelab-alerts. The briefing pushes (m.text + mention) only when
+needs_dan is true; otherwise it is a silent m.notice.
+
+  lab-briefing-digest           send (cron 09:00, /etc/cron.d/lab-briefing-digest)
+  lab-briefing-digest --print   print the JSON, send nothing
+
+Sections: ongoing issues with a day count (lab-notify repeats, Kuma monitors down, open doc drift),
+what fired since the last briefing (alerts held overnight or as repeats, and recoveries), resource cards
+waiting, weekly reports posted since the last briefing, idle Claude threads to close (lab-threads 'cold').
+Read-only apart from the HTTP POST. Secret: /root/.creds/n8n-update-report.secret (same header as update-report).
+"""
+import json, subprocess, sys, time, datetime, urllib.request
+sys.path[:0] = ['/usr/local/sbin', '/usr/local/lib/lab-notify']
+import alert_policy as ap
+
+WEBHOOK = 'http://192.168.4.54:5678/webhook/lab-briefing'
+SECRET = '/root/.creds/n8n-update-report.secret'
+now = time.time()
+since = now - 24 * 3600
+
+
+def hm(ts):
+    return time.strftime('%a %H:%M', time.localtime(ts))
+
+
+def safe(fn, default):
+    try:
+        return fn()
+    except Exception as e:
+        print(f'section failed: {fn.__name__}: {str(e)[:120]}', file=sys.stderr)
+        return default
+
+
+def ongoing():
+    out = []
+    seen = json.load(open(ap.SEEN))
+    for k, v in sorted(seen.items(), key=lambda kv: kv[1].get('first', 0)):
+        if v.get('count', 1) >= 2 and now - v.get('last', 0) < ap.REPEAT_S:
+            days = int((now - v['first']) // 86400) + 1
+            out.append(f'{v.get("title", k)}: day {days}, {v["count"]} alerts since {time.strftime("%b %d", time.localtime(v["first"]))}')
+    return out
+
+
+def kuma_down():
+    d = json.load(open('/var/lib/homelab-status/kuma-monitors.json'))
+    return [f'{m["name"]} down in Uptime Kuma ({m.get("last_msg", "")[:60]})'
+            for m in d.get('monitors', []) if m.get('active') and m.get('last_status_label') == 'down']
+
+
+def drift():
+    d = json.load(open('/var/lib/homelab-status/doc-drift.json'))
+    return [f'Doc drift: {f["text"][:140]} (fix: update ARCHITECTURE.md, or add {f["key"]} to /etc/lab-doc-drift.ignore)'
+            for f in d.get('drift', [])]
+
+
+def fired():
+    held, recovered, weekly = [], [], []
+    for ln in open(ap.SPOOL):
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        if e.get('ts', 0) < since:
+            continue
+        t = e.get('title', '')
+        if 'weekly' in t.lower():
+            weekly.append(f'{t} posted {hm(e["ts"])}, see the room')
+        elif e.get('held') and 'quiet hours' in e.get('reason', ''):
+            held.append(f'{hm(e["ts"])} {t}' + (f': {e["first"]}' if e.get('first') else ''))
+        elif e.get('level') == 'normal' and ap.re.search(r'(?i)\bUp\b.*Uptime-Kuma|\bOK\b|recovered|again', t + ' ' + e.get('first', '')):
+            recovered.append(f'{hm(e["ts"])} {t}')
+    return held, recovered, weekly
+
+
+def cards():
+    import resources_review_lib as r
+    return len(r.list_by_status(r.load_ledger(), 'pending'))
+
+
+def idle_threads():
+    d = json.loads(subprocess.run(['/usr/local/sbin/lab-threads', '--json'], capture_output=True, text=True, timeout=60).stdout)
+    return [f'{s.get("title") or s.get("name")}: idle {int(s.get("idle_min") or 0) // 60} h, {s.get("link") or ""}'.rstrip(', ')
+            for s in d.get('sessions', []) if s.get('live') and 'cold' in (s.get('flags') or [])]
+
+
+ong = safe(ongoing, []) + safe(kuma_down, [])
+dr = safe(drift, [])
+held, rec, weekly = safe(fired, ([], [], []))
+n_cards = safe(cards, 0)
+idle = safe(idle_threads, [])
+
+lines = []
+if held:
+    lines += ['Held overnight (quiet hours):'] + [f'  • {x}' for x in held]
+if ong:
+    lines += ['Ongoing:'] + [f'  • {x}' for x in ong]
+if dr:
+    lines += ['Doc drift open:'] + [f'  • {x}' for x in dr]
+if rec:
+    lines += ['Recovered since yesterday:'] + [f'  • {x}' for x in rec[-8:]]
+if n_cards:
+    lines.append(f'{n_cards} resource card(s) waiting in #resources-review.')
+if weekly:
+    lines += [f'  • {x}' for x in weekly]
+if idle:
+    lines += ['Idle Claude threads to close:'] + [f'  • {x}' for x in idle]
+needs = bool(held or dr or idle or n_cards)
+out = {'generated': datetime.datetime.now(datetime.timezone.utc).strftime('%FT%TZ'), 'needs_dan': needs, 'lines': lines}
+if '--print' in sys.argv:
+    print(json.dumps(out, indent=1, ensure_ascii=False))
+    sys.exit(0)
+req = urllib.request.Request(WEBHOOK, data=json.dumps(out).encode(), method='POST',
+                             headers={'Content-Type': 'application/json', 'X-Report-Secret': open(SECRET).read().strip()})
+try:
+    with urllib.request.urlopen(req, timeout=30) as r:
+        print(f'{out["generated"]} sent http={r.status} needs_dan={needs}')
+except Exception as e:
+    print(f'webhook failed: {e}, falling back to lab-notify', file=sys.stderr)
+    subprocess.run(['/usr/local/sbin/lab-notify', '--level', 'urgent' if needs else 'normal', 'Lab briefing (n8n webhook failed)'],
+                   input='\n'.join(lines) or 'Nothing needs you.', text=True)

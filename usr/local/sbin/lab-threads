@@ -21,6 +21,8 @@ Each fires once when it becomes true, again only after it cleared (a new NEEDS_D
   cliff    idle 45-60 min, context > 100K, not DONE (cache expires at 60)      -> reply within 10 min or ignore
   cold     idle > 60 min, context > 100K: batched "retire" line; a cold-only message at most every 2 h
 Not alerted (no action possible): usage limits, DONE threads, Opus alone. `limit` still shows in the table.
+Since 2026-12-07 (Dan, quieter alerts) only perm, denied and stuck are sent, as urgent; ask, cliff and cold are table-only,
+and cold threads are listed in the 09:00 briefing by lab-briefing-digest.
 Read-only except the state file and lab-notify. Message text sent: the thread title or first task words, and the NEEDS_DAN ask.
 """
 import glob, json, os, re, subprocess, sys, time, zlib
@@ -239,7 +241,9 @@ def notify(rows, dry=False):
     now_keys, fresh = set(), []
     for r in (x for x in rows if x['live']):
         for fl in r['flags']:
-            if fl not in ('perm', 'ask', 'denied', 'stuck', 'cliff', 'cold'):
+            # 2026-12-07 (Dan): only blocked threads go to Matrix. ask is dropped (the Claude app already notifies),
+            # cliff and cold are dropped; idle threads to close are listed in the 09:00 briefing (lab-briefing-digest).
+            if fl not in ('perm', 'denied', 'stuck'):
                 continue
             key = f'{fl}:{r["session_id"]}' + (f':{zlib.crc32(r["state"].encode()):x}' if fl == 'ask' else '')
             now_keys.add(key)
@@ -266,7 +270,7 @@ def notify(rows, dry=False):
         if dry:
             print(title + '\n' + body)
             return send
-        p = subprocess.run(['/usr/local/sbin/lab-notify', title], input=body, text=True, capture_output=True)
+        p = subprocess.run(['/usr/local/sbin/lab-notify', '--level', 'urgent', title], input=body, text=True, capture_output=True)
         if p.returncode != 0:
             print('lab-notify failed:', p.stderr[:200], file=sys.stderr)
             now_keys -= {k for _, _, k in send}  # retry next run

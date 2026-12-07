@@ -436,7 +436,7 @@ def notify_matrix_with_images(entry: dict, room_id: str | None = None) -> dict:
         event_id = prev_parent_eid
         thread_eid_return = prev_thread_eid
     else:
-        resp = _matrix_send_with_retry(lambda: client.send_text(room, parent_text, html=parent_html))
+        resp = _matrix_send_with_retry(lambda: client.send_text(room, parent_text, html=parent_html, msgtype="m.notice"))  # 2026-12-07: cards are silent, count goes in the 09:00 briefing
         event_id = resp.get("event_id")
         thread_eid_return = None
     body_md = (entry.get("body_md") or "").strip()
@@ -445,7 +445,7 @@ def notify_matrix_with_images(entry: dict, room_id: str | None = None) -> dict:
             if prev_thread_eid:
                 _matrix_send_with_retry(lambda: client.edit_text(room, prev_thread_eid, body_md, html=body_html, thread_root=event_id))
             else:
-                resp2 = _matrix_send_with_retry(lambda: client.send_text(room, body_md, html=body_html, thread_root=event_id))
+                resp2 = _matrix_send_with_retry(lambda: client.send_text(room, body_md, html=body_html, thread_root=event_id, msgtype="m.notice"))
                 thread_eid_return = resp2.get("event_id")
         except Exception as e:
             print(f"warn: thread body send/edit failed: {e}")
@@ -491,7 +491,7 @@ def notify_matrix_with_images(entry: dict, room_id: str | None = None) -> dict:
             lines = [f"thread images for `{entry.get('id')}`: {len(uploaded)} ok"]
             if errors:
                 lines.append(f"{len(errors)} failed")
-            client.send_text(room, "\n".join(lines), thread_root=event_id)
+            client.send_text(room, "\n".join(lines), thread_root=event_id, msgtype="m.notice")
         except Exception:
             pass
     return {"ok": True, "event_id": event_id, "room_id": room, "images": uploaded, "image_errors": errors}

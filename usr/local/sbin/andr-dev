@@ -1,6 +1,7 @@
 #!/bin/bash
-# andr-dev [BRANCH]: refresh the standing dev instance (db andr_dev, app andr-review-app-dev, DEV banner).
-# Restores andr_dev from the newest backup, migrates, runs the app from BRANCH (default main). Never touches live.
+# andr-dev [BRANCH]: refresh the standing dev instance (db andr_dev, app andr-review-app-dev, DEV banner,
+# Cloudflare Access sign-in at andr-review-dev.leonbasu.dev, LAN 192.168.4.68:8094). Restores andr_dev from the
+# newest backup, migrates, runs the app from BRANCH (default main). Never touches live.
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
 BR="${1:-main}"; SRC=/tank/andr/andr-data; PORT=8094
@@ -8,8 +9,12 @@ D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 if [ -d "/root/work-dev/.git" ] && git -C /root/work-dev rev-parse --verify -q "$BR" >/dev/null; then REPO=/root/work-dev; else REPO=$SRC; fi
 git -C "$REPO" archive "$BR" | tar x -C "$D"
 andr-copy dev --fresh --port $PORT --repo "$D"
-pct exec 221 -- bash -c "cd /root/stage-0067; grep -q '^ENV_LABEL=' review-app-dev.env || echo 'ENV_LABEL=DEV' >> review-app-dev.env
+pct push 221 /root/.creds/andr-dev.aud /root/stage-0067/dev.aud --perms 600
+pct exec 221 -- bash -c "cd /root/stage-0067
+for k in CF_ACCESS_TEAM_DOMAIN ALLOWED_EMAIL_DOMAIN REVIEW_ADMINS REVIEW_EDITORS; do v=\$(docker inspect andr-review-app-live --format '{{range .Config.Env}}{{println .}}{{end}}' | grep \"^\$k=\" | head -1); grep -v \"^\$k=\" review-app-dev.env > e.tmp; echo \"\$v\" >> e.tmp; mv e.tmp review-app-dev.env; done
+grep -v '^AUTH_MODE=\|^ALLOW_STUB_AUTH=\|^CF_ACCESS_AUD=\|^ENV_LABEL=' review-app-dev.env > e.tmp; mv e.tmp review-app-dev.env
+echo AUTH_MODE=cf_access >> review-app-dev.env; echo \"CF_ACCESS_AUD=\$(cat dev.aud)\" >> review-app-dev.env; echo ENV_LABEL=DEV >> review-app-dev.env; chmod 600 review-app-dev.env
 docker rm -f andr-review-app-dev >/dev/null
-docker create --name andr-review-app-dev -p 127.0.0.1:$PORT:8080 --env-file review-app-dev.env andr-review-app:dev >/dev/null
+docker create --name andr-review-app-dev -p 192.168.4.68:$PORT:8080 --env-file review-app-dev.env andr-review-app:dev >/dev/null
 docker network connect andr-review-net andr-review-app-dev; docker start andr-review-app-dev >/dev/null; sleep 6
-echo \"dev app from $BR: \$(curl -s http://127.0.0.1:$PORT/healthz)\""
+echo \"dev app from $BR: \$(curl -s http://192.168.4.68:$PORT/healthz), signed out \$(curl -s -o /dev/null -w '%{http_code}' http://192.168.4.68:$PORT/)\""

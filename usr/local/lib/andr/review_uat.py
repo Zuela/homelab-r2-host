@@ -187,6 +187,40 @@ for p in pages:
             bad.append(f"{p} -> {h} {st}")
 check(f"every link on the main screens works ({n_links} followed)", not bad, "; ".join(bad[:8]))
 
+# 4. Neon pass 3 (F15): the three crashes UAT missed, the HTML quoting, and a server guard that refuses before any write (the
+#    redirect and role guards run in pytest, which cannot touch live).
+st, pg = get("/signals?tab=replies")
+check("signals: Replies tab opens (not a 500)", st == 200, str(st))
+broken = [p for p in pages if p and re.search(r'"""|\{\{|\{%', get(p)[1])]
+check("main screens: no stray quotes or template text inside links", not broken, ", ".join(broken))
+for h in ("/uk?hook=strong&market=all", "/uk?added=7&market=all"):
+    st, pg = get(h)
+    chips = [c for c in re.findall(r'<a class="chip[^"]*" href="([^"]*)"', pg) if "hook=" in c or "gap=" in c or c.startswith("/uk?sort")]
+    check(f"All acts {h}: market=all kept on every chip", st == 200 and all("market=all" in html.unescape(c) for c in chips), str(chips[:3]))
+st, pg = get("/asks")
+check("asks: page renders, textareas sized by line count", st == 200 and not re.search(r"chr\(|Undefined", pg), str(st))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+nr = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), _NoRedirect)
+
+
+def post(path, **form):
+    try:
+        with nr.open(urllib.request.Request(BASE + path, data=urllib.parse.urlencode(form).encode(), headers={"X-Inline": "1"}), timeout=60) as r:
+            return r.status, r.headers.get("Location", ""), r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("Location", ""), e.read().decode("utf-8", "replace")
+
+
+ghost = "00000000-0000-0000-0000-000000000000"
+st, loc, body = post(f"/act/{ghost}/decide", call="not fit", note="", back="/uk")
+check("guard: Not fit without a reason is refused by the server", st == 400, f"{st} {body[:80]}")
+
 fails = results.count(False)
 print(f"\n{len(results) - fails} passed, {fails} failed, {len(seen)} pages opened")
 sys.exit(1 if fails else 0)

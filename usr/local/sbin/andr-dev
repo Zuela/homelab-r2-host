@@ -18,4 +18,9 @@ docker rm -f andr-review-app-dev >/dev/null
 docker create --name andr-review-app-dev -p 192.168.4.68:$PORT:8080 --env-file review-app-dev.env andr-review-app:dev >/dev/null
 docker network connect andr-review-net andr-review-app-dev; docker start andr-review-app-dev >/dev/null; sleep 6
 echo \"dev app from $BR: \$(curl -s http://192.168.4.68:$PORT/healthz), signed out \$(curl -s -o /dev/null -w '%{http_code}' http://192.168.4.68:$PORT/)\""
+# Neon and anyone reviewing read code ONLY from here: the exact tree dev is running, never the main checkout.
+{ OUT=/tank/andr/audit/dev-code; mkdir -p /tank/andr/audit; rm -rf "$OUT.new"; mkdir "$OUT.new"; cp -a "$D"/. "$OUT.new"/
+  printf 'branch: %s\ncommit: %s\ndeployed_at_utc: %s\ncontainer_started_utc: %s\nread code only from this folder; it is the tree the dev site runs\n' "$BR" "$(git -C "$REPO" rev-parse "$BR")" "$(date -u +%FT%TZ)" "$(pct exec 221 -- docker inspect andr-review-app-dev --format '{{.State.StartedAt}}')" > "$OUT.new/DEPLOYED.txt"
+  chmod -R a+rX,a-w "$OUT.new"; chmod u+w "$OUT.new"; rm -rf "$OUT.old"; [ -d "$OUT" ] && mv "$OUT" "$OUT.old"; mv "$OUT.new" "$OUT"; chmod -R u+w "$OUT.old" 2>/dev/null; rm -rf "$OUT.old"
+  cp "$OUT/DEPLOYED.txt" /tank/andr/audit/DEPLOYED.txt; echo "dev code exported to $OUT"; } || echo "WARN: dev-code export failed"
 echo "UAT walk:"; andr-uat dev | grep -v "^PASS" || true

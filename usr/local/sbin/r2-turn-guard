@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Claude Code PreToolUse turn/compaction guard (token-burn follow-up, 2026-12-08).
+
+Reads PreToolUse hook JSON on stdin, finds the active session transcript (.jsonl),
+and counts assistant turns and auto-compactions (compact_boundary):
+  - Soft warn (default >= 1 compaction or >= 50 turns): allow with additionalContext
+    at milestone intervals so the worker plans a handoff before context balloons.
+  - Hard brake (default >= 2 compactions or >= 100 turns): deny work tools via
+    hookSpecificOutput.permissionDecision="deny" while allowing Read/Glob/Grep,
+    handoff writes under agent/state/handoff/ or .claude/projects/, and thread
+    reply tools so the worker can post its handoff and stop cleanly.
+
+Env overrides (for testing/tuning): R2_TURN_GUARD_WARN_TURNS,
+R2_TURN_GUARD_WARN_COMPACTS, R2_TURN_GUARD_HARD_TURNS, R2_TURN_GUARD_HARD_COMPACTS.
+Fail-open on parse/IO errors so a hook issue never wedges Claude Code.
+"""
+import glob
+import json
+import os
+import sys
+
+PROJECTS_ROOT = "/root/.claude/projects"
+WARN_TURNS = int(os.environ.get("R2_TURN_GUARD_WARN_TURNS", "50"))
+WARN_COMPACTS = int(os.environ.get("R2_TURN_GUARD_WARN_COMPACTS", "1"))
+HARD_TURNS = int(os.environ.get("R2_TURN_GUARD_HARD_TURNS", "100"))
+HARD_COMPACTS = int(os.environ.get("R2_TURN_GUARD_HARD_COMPACTS", "2"))
+
+ALWAYS_ALLOW_TOOLS = {
+    "Read",
+    "Glob",
+    "Grep",
+    "ToolSearch",
+    "mcp__hearthbot__post_message",
+    "mcp__hearthbot__edit_message",
+    "mcp__hearthbot__no_reply_needed",
+    "mcp__hearthbot__update_progress_checklist",
+    "mcp__hearthbot__read_thread",
+    "mcp__hearthbot__read_project_chat",
+    "mcp__hearthbot__read_project_file",
+    "mcp__hearthbot__list_project_files",
+    "mcp__claude-code-remote__send_message",
+}
+
+HANDOFF_WRITE_TOOLS = {"Write", "Edit", "MultiEdit"}
+HANDOFF_PREFIXES = (
+    "/tank/studio-homelab/agent/state/handoff/",
+    "/root/.claude/projects/",
+)
+
+
+def find_transcript(payload):
+    """Locate the JSONL transcript for this hook call."""
+    tp = payload.get("transcript_path")
+    if tp and os.path.isfile(tp):
+        return tp
+    sid = payload.get("session_id") or ""
+    if not sid:
+        return None
+    direct = os.path.join(PROJECTS_ROOT, "-root", f"{sid}.jsonl")
+    if os.path.isfile(direct):
+        return direct
+    matches = glob.glob(os.path.join(PROJECTS_ROOT, "*", f"{sid}.jsonl"))
+    return matches[0] if matches else None
+
+
+def count_transcript(path):
+    """Return (turns, compacts) from a session JSONL transcript."""
+    turns = 0
+    compacts = 0
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if '"compact_boundary"' in line:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") == "system" and d.get("subtype") == "compact_boundary":
+                    compacts += 1
+            elif '"assistant"' in line:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") == "assistant" and (d.get("message") or {}).get("model") != "<synthetic>":
+                    turns += 1
+    return turns, compacts
+
+
+def is_handoff_write(tool_name, tool_input, cwd):
+    """Allow Write/Edit only to handoff or project memory paths after hard stop."""
+    if tool_name not in HANDOFF_WRITE_TOOLS:
+        return False
+    raw = (tool_input or {}).get("file_path") or ""
+    if not raw:
+        return False
+    ap = os.path.normpath(raw if raw.startswith("/") else os.path.join(cwd or "/", raw))
+    return any(ap.startswith(p) for p in HANDOFF_PREFIXES)
+
+
+def milestone_tag(turns, compacts):
+    """Throttle soft warnings to compact milestones and every 25 turns."""
+    return f"c{compacts}-t{turns // 25}"
+
+
+def should_emit_soft_warn(sid, tag):
+    """Return True once per milestone tag per session (stored in /tmp)."""
+    if not sid:
+        return True
+    marker = f"/tmp/.r2-turn-guard-{os.path.basename(sid)}.warned"
+    try:
+        if os.path.isfile(marker) and open(marker).read().strip() == tag:
+            return False
+        with open(marker, "w") as fh:
+            fh.write(tag)
+    except OSError:
+        pass
+    return True
+
+
+def emit(decision, reason=None, context=None):
+    out = {"hookEventName": "PreToolUse", "permissionDecision": decision}
+    if reason:
+        out["permissionDecisionReason"] = reason
+    if context:
+        out["additionalContext"] = context
+    print(json.dumps({"hookSpecificOutput": out}))
+    sys.exit(0)
+
+
+def main():
+    payload = json.load(sys.stdin)
+    tp = find_transcript(payload)
+    if not tp:
+        return
+    turns, compacts = count_transcript(tp)
+    hard = compacts >= HARD_COMPACTS or turns >= HARD_TURNS
+    soft = compacts >= WARN_COMPACTS or turns >= WARN_TURNS
+    if not soft and not hard:
+        return
+
+    tool = payload.get("tool_name", "")
+    ti = payload.get("tool_input") or {}
+    cwd = payload.get("cwd") or ""
+    sid = payload.get("session_id") or ""
+
+    if hard:
+        if tool in ALWAYS_ALLOW_TOOLS or is_handoff_write(tool, ti, cwd):
+            return
+        emit(
+            "deny",
+            reason=(
+                f"TOKEN GUARD: session reached {turns} turns and {compacts} compaction(s) "
+                f"(cap: {HARD_TURNS} turns or {HARD_COMPACTS} compactions; AGENTS.md targets ~40 turns). "
+                "Work tools are blocked. Write a short handoff under "
+                "/tank/studio-homelab/agent/state/handoff/<topic>.md, post "
+                "State: NEEDS_DAN (rotate to a fresh thread; handoff at <path>), and stop."
+            ),
+        )
+
+    tag = milestone_tag(turns, compacts)
+    if should_emit_soft_warn(sid, tag):
+        emit(
+            "allow",
+            context=(
+                f"TOKEN GUARD WARNING: this session is at {turns} turns and {compacts} compaction(s). "
+                f"Hard stop triggers at {HARD_TURNS} turns or {HARD_COMPACTS} compactions. "
+                "Wrap up the current step, write a handoff to "
+                "/tank/studio-homelab/agent/state/handoff/<topic>.md, and ask to rotate to a fresh thread."
+            ),
+        )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        sys.exit(0)

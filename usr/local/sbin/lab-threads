@@ -18,10 +18,11 @@ Each fires once when it becomes true, again only after it cleared (a new NEEDS_D
   ask      idle and the last reply ends with State: NEEDS_DAN (...)             -> answer in the thread
   denied   latest tool result was an auto-mode denial, then 2 min of nothing   -> say go ahead or skip
   stuck    status busy but the log has not changed for 20 min                  -> open it; kill <pid> if frozen
+  burn     live session crossed 100 turns or 2 compactions                     -> rotate thread or kill <pid>
   cliff    idle 45-60 min, context > 100K, not DONE (cache expires at 60)      -> reply within 10 min or ignore
   cold     idle > 60 min, context > 100K: batched "retire" line; a cold-only message at most every 2 h
 Not alerted (no action possible): usage limits, DONE threads, Opus alone. `limit` still shows in the table.
-Since 2026-12-07 (Dan, quieter alerts) only perm, denied and stuck are sent, as urgent; ask, cliff and cold are table-only,
+Since 2026-12-07 (Dan, quieter alerts) only perm, denied, stuck and burn are sent, as urgent; ask, cliff and cold are table-only,
 and cold threads are listed in the 09:00 briefing by lab-briefing-digest.
 Read-only except the state file and lab-notify. Message text sent: the thread title or first task words, and the NEEDS_DAN ask.
 """
@@ -34,6 +35,7 @@ STATE = '/var/lib/lab-threads/alerted.json'
 TAIL = 400_000
 STATE_RE = re.compile(r'^State: (NEEDS_DAN|BLOCKED|DONE)\b(.*)$', re.M)
 CLIFF_MIN, COLD_MIN, BIG_CTX, STUCK_MIN, COLD_EVERY_S = 45, 60, 100_000, 20, 7200
+BURN_TURNS, BURN_COMPACTS = 100, 2
 HEAD = 300_000
 TITLE_RE = re.compile(r'"name":"mcp__hearthbot__rename_thread","input":\{"title":"((?:[^"\\\\]|\\\\.){1,120})"')
 NOTE_RE = re.compile(r'<note>\s*(.{10,6000}?)\s*</note>', re.S)
@@ -60,12 +62,34 @@ def text_of(content):
 
 
 def inspect_log(sid):
-    """Context tokens, model, last State line, and error flags from the tail of a session log."""
+    """Context tokens, model, last State line, error flags, and total turns/compacts from a session log."""
     path = f'{PROJECTS}/{sid}.jsonl'
-    out = {'ctx': None, 'model': None, 'state': None, 'limit': False, 'denied': False, 'log_age_s': None}
+    out = {'ctx': None, 'model': None, 'state': None, 'limit': False, 'denied': False, 'log_age_s': None,
+           'turns': 0, 'compacts': 0}
     if not os.path.exists(path):
         return out
     out['log_age_s'] = int(time.time() - os.path.getmtime(path))
+    turns = compacts = 0
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            for ln in f:
+                if '"compact_boundary"' in ln:
+                    try:
+                        d = json.loads(ln)
+                        if d.get('type') == 'system' and d.get('subtype') == 'compact_boundary':
+                            compacts += 1
+                    except ValueError:
+                        pass
+                elif '"assistant"' in ln:
+                    try:
+                        d = json.loads(ln)
+                        if d.get('type') == 'assistant' and (d.get('message') or {}).get('model') != '<synthetic>':
+                            turns += 1
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    out['turns'], out['compacts'] = turns, compacts
     last_result_denied = None
     for line in tail_lines(path, TAIL):
         try:
@@ -170,6 +194,8 @@ def build(s, sid, live, now):
     busy = s.get('status') == 'busy'
     if live and busy and (log['log_age_s'] or 0) > STUCK_MIN * 60:
         flags.append('stuck')
+    if live and ((log['compacts'] or 0) >= BURN_COMPACTS or (log['turns'] or 0) >= BURN_TURNS):
+        flags.append('burn')
     if live and not busy and (log['state'] or '').startswith('NEEDS_DAN'):
         flags.append('ask')
     if live and idle is not None and big and not busy:
@@ -179,7 +205,7 @@ def build(s, sid, live, now):
             flags.append('cold')
     title, link = topic_and_link(sid, s.get('bridgeSessionId')) if live else (None, None)
     return {'id': sid[:8], 'session_id': sid, 'name': s.get('name'), 'title': title, 'link': link, 'pid': s.get('pid'), 'log_age_min': None if log['log_age_s'] is None else f"{log['log_age_s'] // 60} min", 'live': live, 'status': s.get('status') or ('ended' if not live else None),
-            'waiting_for': s.get('waitingFor'), 'idle_min': idle, 'ctx': log['ctx'], 'model': log['model'], 'state': log['state'], 'flags': flags}
+            'waiting_for': s.get('waitingFor'), 'idle_min': idle, 'ctx': log['ctx'], 'turns': log['turns'], 'compacts': log['compacts'], 'model': log['model'], 'state': log['state'], 'flags': flags}
 
 
 def handoffs():
@@ -200,10 +226,11 @@ def table(rows, hs):
         return '-' if n is None else f'{n/1000:.0f}K'
     def short(model):
         return '-' if not model else re.sub(r'^claude-', '', model)[:14]
-    lines = [f'{"ID":9}{"STATUS":8}{"IDLE":>7} {"CTX":>5}  {"MODEL":15}{"FLAGS":13}STATE']
+    lines = [f'{"ID":9}{"STATUS":8}{"IDLE":>7} {"CTX":>5} {"T/C":>8}  {"MODEL":15}{"FLAGS":13}STATE']
     for r in rows:
         idle = '-' if r['idle_min'] is None else f"{r['idle_min']:.0f}m"
-        lines.append(f'{r["id"]:9}{(r["status"] or "-"):8}{idle:>7} {k(r["ctx"]):>5}  {short(r["model"]):15}{",".join(r["flags"]) or "-":13}{r["state"] or "-"}')
+        tc = f'{r.get("turns") or 0}/{r.get("compacts") or 0}'
+        lines.append(f'{r["id"]:9}{(r["status"] or "-"):8}{idle:>7} {k(r["ctx"]):>5} {tc:>8}  {short(r["model"]):15}{",".join(r["flags"]) or "-":13}{r["state"] or "-"}')
     if not rows:
         lines.append('(no live sessions)')
     if hs:
@@ -223,6 +250,7 @@ def alert_line(fl, r):
         'ask': f'{who} asks: {ask or "see last reply"}.\n  Do: answer in {where}',
         'denied': f'{who} was blocked by auto mode and stopped ({idle}).\n  Do: open {where} and say go ahead, or tell it to skip.',
         'stuck': f'{who} shows busy but has logged nothing for {(r.get("log_age_min") or idle)}.\n  Do: open {where}. If it is frozen: kill {r["pid"]}',
+        'burn': f'{who} hit {r["turns"]} turns / {r["compacts"]} compactions ({ctx} context).\n  Do: rotate in {where} or kill {r["pid"]}',
         'cliff': f'{who} idle {idle} with {ctx} context, cache expires at 60 min.\n  Do: reply in {where} within 10 min if you still need it, otherwise ignore.',
         'cold': f'retire {who}: idle {idle}, {ctx} context. kill {r["pid"]}',
     }[fl]
@@ -243,13 +271,13 @@ def notify(rows, dry=False):
         for fl in r['flags']:
             # 2026-12-07 (Dan): only blocked threads go to Matrix. ask is dropped (the Claude app already notifies),
             # cliff and cold are dropped; idle threads to close are listed in the 09:00 briefing (lab-briefing-digest).
-            if fl not in ('perm', 'denied', 'stuck'):
+            if fl not in ('perm', 'denied', 'stuck', 'burn'):
                 continue
             key = f'{fl}:{r["session_id"]}' + (f':{zlib.crc32(r["state"].encode()):x}' if fl == 'ask' else '')
             now_keys.add(key)
             if key not in old:
                 fresh.append((fl, r, key))
-    order = ['perm', 'ask', 'denied', 'stuck', 'cliff', 'cold']
+    order = ['perm', 'ask', 'denied', 'stuck', 'burn', 'cliff', 'cold']
     fresh.sort(key=lambda x: order.index(x[0]))
     act = [x for x in fresh if x[0] != 'cold']
     cold = [x for x in fresh if x[0] == 'cold']
@@ -261,7 +289,7 @@ def notify(rows, dry=False):
         counts = {}
         for fl, _, _ in act:
             counts[fl] = counts.get(fl, 0) + 1
-        label = {'perm': 'needs approval', 'ask': 'has a question', 'denied': 'blocked', 'stuck': 'stuck', 'cliff': 'about to go cold'}
+        label = {'perm': 'needs approval', 'ask': 'has a question', 'denied': 'blocked', 'stuck': 'stuck', 'burn': 'over turn/compact cap', 'cliff': 'about to go cold'}
         title = 'Claude threads: ' + (', '.join(f'{n} {label[f]}' for f, n in counts.items()) or f'{len(cold)} to retire')
         body = '\n'.join(('- ' if fl != 'cold' else '') + alert_line(fl, r) for fl, r, _ in act)
         if cold:

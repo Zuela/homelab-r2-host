@@ -98,7 +98,7 @@ dm = re.search(r'<b>(\d+)</b>need a decision<span>(.*?)</span>', today, re.S)
 parts = re.findall(r'<a href="([^"]+)">(\d+) (managers|team links|companies|fixes)</a>', dm.group(2)) if dm else []
 check("need a decision: four parts, each a link", len(parts) == 4, str(parts))
 check("need a decision: parts add up", bool(dm) and sum(int(p[1]) for p in parts) == int(dm.group(1)))
-tab_label = {"managers": r"Managers (\d+)", "team links": r"Company links (\d+)", "companies": r"Companies (\d+)"}
+tab_label = {"managers": r"To review (\d+)", "team links": r"Company links (\d+)", "companies": r"Companies (\d+)"}
 for h, num, name in parts:
     st, pg = get(html.unescape(h))
     if name == "fixes":
@@ -107,7 +107,7 @@ for h, num, name in parts:
     else:
         mm = re.search(tab_label[name], pg)
         check(f"need a decision, {name}: card {num} = tab count", st == 200 and bool(mm) and int(mm.group(1)) == int(num),
-              f"tab {mm.group(1) if mm else '?'}")
+              f"tab {mm.group(1) if mm else '?'}" + ("" if mm else " | " + re.sub(r"\s+", " ", (re.search(r'<nav class="tabs".*?</nav>', pg, re.S) or re.search(r"<h1.*", pg)).group(0))[:300]))
 
 # 1c. ready for a way in: card number = companies listed
 href, n = by_label.get("ready for a way in", ("", "0"))
@@ -117,11 +117,27 @@ left = re.search(r"Show more \((\d+) left\)", pg)
 check(f"ready for a way in: card {n} = companies listed", st == 200 and cards_on + (int(left.group(1)) if left else 0) == nint(n),
       f"{cards_on} shown, {left.group(1) if left else 0} left")
 
+check("ready for a way in: the page shows the active filter chip with a clear link",
+      f"Ready for a way in ({n})" in pg and "Clear filter" in pg, "chip missing")
+
 # 1d. asks to follow up
 href, n = by_label.get("asks to follow up", ("", "0"))
 st, pg = get(href)
 fu = len(re.findall(r'<div class="card ask s-followup"', pg))
 check(f"asks to follow up: card {n} = Follow up cards", st == 200 and fu == nint(n), f"page {fu}")
+
+# Phase 3: the Stalled chip count equals the cards on its page; drafts are editable; no 6-act overflow
+st, pg = get("/asks")
+m = re.search(r"Stalled \((\d+)\)", pg)
+st2, pg2 = get("/asks?show=stalled")
+cards = len(re.findall(r'<div class="card ask ', pg2))
+check("asks: Stalled chip count = cards on the Stalled page", st == 200 and st2 == 200 and bool(m) and cards == int(m.group(1)), f"chip {m.group(1) if m else None}, page {cards}")
+check("asks: draft boxes are editable (no readonly)", "readonly" not in " ".join(re.findall(r"<textarea[^>]*>", pg)), "readonly found")
+check("asks: at most two acts shown before the fold", all(len(re.findall(r'class="askact"', c.split("</details>")[0])) <= 2 for c in pg.split('<div class="card ask ')[1:]), "more than two lead acts")
+
+# Review: every card marked ready has its source line (Neon P1)
+st, pg = get("/review?flag=ready")
+check("review ready: every ready card shows a source line", st == 200 and (not re.search(r"No source line was found", pg)), "a ready card has no line")
 
 # 1e. by source: each week number = rows on its link
 src_links = re.findall(r'<a href="(/uk\?source=[^"]+added=7[^"]*)">(\d+)</a>', today)
@@ -144,7 +160,7 @@ for h in dict.fromkeys(h for h in links(uk) if h.startswith("/uk?") and ("source
         ok = rows_on(pg) == min(int(m.group(1)), 50)
     check(f"All acts filter {h}: filter applies, rows match", ok, f"status {st}")
 
-for p in ["/sources", "/", "/?show=all", "/asks", "/asks?show=intro", "/asks?show=cold", "/asks?show=warm", "/review", "/review?tab=links",
+for p in ["/sources", "/", "/?show=all", "/asks", "/asks?show=intro", "/asks?show=cold", "/asks?show=warm", "/asks?show=stalled", "/review", "/review?tab=links",
           "/review?tab=companies", "/fixes", "/signals"]:
     check(f"opens {p}", get(p)[0] == 200, f"status {get(p)[0]}")
 

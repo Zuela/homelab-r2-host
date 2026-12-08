@@ -37,4 +37,5 @@ backup=$(pct exec 221 -- bash -c 'F=/backups/andr-pre-live-run-$(date -u +%Y%m%d
 log "START $name sha $have load $id backup $backup"
 set +e; ANDR_LOAD_ID="$id" bash "$f"; rc=$?; set -e
 log "END $name load $id rc $rc"
+if [ "$rc" = 0 ]; then echo "UAT walk on live (read only):"; andr-uat live > /tmp/andr-uat-live.out 2>&1; urc=$?; tail -3 /tmp/andr-uat-live.out; grep "^FAIL" /tmp/andr-uat-live.out; log "UAT live rc $urc load $id"; fi
 echo "load id: $id (undo: andr-live-run undo $id)"; exit $rc

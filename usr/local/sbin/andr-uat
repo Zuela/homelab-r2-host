@@ -1,0 +1,22 @@
+#!/bin/bash
+# andr-uat dev|live: walk the review app like a person (ops/uat/review_uat.py), read only.
+# Starts a throwaway copy of the target's app image with stub sign-in, on the same database, runs the walk, removes it.
+# dev: the standing dev instance (andr_dev). live: the live image on the live database (it only reads; the script sends GETs after sign-in).
+set -uo pipefail
+T="${1:-dev}"; case "$T" in dev|live) ;; *) echo "usage: andr-uat dev|live" >&2; exit 2;; esac
+SRC="$(dirname "$(readlink -f "$0")")"; [ -f "$SRC/review_uat.py" ] || SRC=/usr/local/lib/andr
+pct push 221 "$SRC/review_uat.py" /root/review_uat.py >/dev/null
+pct exec 221 -- bash -s "$T" <<'EOS'
+T=$1; C=andr-review-app-$T; N=andr-uat-tmp
+docker rm -f $N >/dev/null 2>&1
+IMG=$(docker inspect $C --format '{{.Config.Image}}') || { echo "no $C container"; exit 3; }
+docker inspect $C --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '^(PG|SESSION_SECRET|ALLOWED_EMAIL_DOMAIN|REVIEW_|ENV_LABEL)' > /root/uat.env
+echo AUTH_MODE=stub >> /root/uat.env; echo ALLOW_STUB_AUTH=1 >> /root/uat.env
+NET=$(docker inspect $C --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' | awk '{print $1}')   # the target's own network, so its database host name resolves
+docker run -d --rm --name $N --network $NET --env-file /root/uat.env $IMG >/dev/null; rm -f /root/uat.env
+IP=$(docker inspect $N --format '{{(index .NetworkSettings.Networks "'$NET'").IPAddress}}')
+for i in $(seq 1 20); do curl -fs http://$IP:8080/healthz >/dev/null && break; sleep 1; done
+python3 -I /root/review_uat.py http://$IP:8080; rc=$?
+docker rm -f $N >/dev/null 2>&1
+exit $rc
+EOS

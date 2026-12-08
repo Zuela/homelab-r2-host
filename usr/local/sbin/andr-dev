@@ -18,3 +18,4 @@ docker rm -f andr-review-app-dev >/dev/null
 docker create --name andr-review-app-dev -p 192.168.4.68:$PORT:8080 --env-file review-app-dev.env andr-review-app:dev >/dev/null
 docker network connect andr-review-net andr-review-app-dev; docker start andr-review-app-dev >/dev/null; sleep 6
 echo \"dev app from $BR: \$(curl -s http://192.168.4.68:$PORT/healthz), signed out \$(curl -s -o /dev/null -w '%{http_code}' http://192.168.4.68:$PORT/)\""
+echo "UAT walk:"; andr-uat dev | grep -v "^PASS" || true

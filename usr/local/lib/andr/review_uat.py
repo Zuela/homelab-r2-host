@@ -81,7 +81,7 @@ check("Today has its cards", all(k in by_label for k in need) and "need a decisi
 
 
 def rows_on(page):
-    return len(re.findall(r'<tr>\s*<td><a href="/act/', page))
+    return len(re.findall(r'<tr[^>]*>\s*<td><a href="/act/', page))
 
 
 # 1a. new acts: card number = rows behind the link (All acts, added in 7 days)
@@ -150,6 +150,7 @@ for h, num in src_links:
 
 # 2. All acts and its chips, Sources, Prospects, Asks
 st, uk = get("/uk")
+check("All acts: Next step acts in place (hook column, forms not only links)", "<th>Hook</th>" in uk and "<th>Next step</th>" in uk and bool(re.search(r'class="ukact"[^>]*>\s*(<form|<details|<a |<span)', uk)))
 check("All acts opens", st == 200 and rows_on(uk) > 0)
 for h in dict.fromkeys(h for h in links(uk) if h.startswith("/uk?") and ("source=" in h or "kind=" in h or "gap=" in h)):
     st, pg = get(h)

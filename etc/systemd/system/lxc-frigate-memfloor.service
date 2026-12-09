@@ -1,0 +1,12 @@
+[Unit]
+Description=Frigate memory floor: 6 GB memory.min on the lxc parent cgroup (CT204 floor needs it; ops/DECISIONS.md 2026-12-09)
+After=pve-guests.service
+Wants=pve-guests.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for i in $(seq 1 60); do [ -w /sys/fs/cgroup/lxc/memory.min ] && break; sleep 5; done; echo 6442450944 > /sys/fs/cgroup/lxc/memory.min'
+
+[Install]
+WantedBy=multi-user.target

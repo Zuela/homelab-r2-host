@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Frigate detection self-heal (Dan approved 2026-12-09, Matrix routing review step 3; ops/DECISIONS.md).
+Runs every minute from /etc/cron.d/lab-frigate-watch.
+Stalled = every camera has frames (camera_fps > 0) but process_fps < 1 on all of them.
+  - stalled 5 min and no recreate in the last 30 min: recreate Frigate in CT204 (compose --force-recreate).
+  - stalled again for 5 min within 30 min of a recreate: one critical page through lab-notify (once per incident).
+Healthy: ping the Kuma push monitor "Frigate detection" (CT201). No ping = Kuma marks it Down after its retries,
+so the one grouped monitor replaces the six per-camera monitors (23-26, 31, 32, paused).
+Flags: --dry-run (print the decision, change nothing), --status.
+"""
+import json, os, subprocess, sys, time, urllib.request
+
+os.environ['PATH'] = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+STATS = os.environ.get('FRIGATE_STATS_URL', 'http://192.168.4.31:5000/api/stats')
+PUSH = 'http://192.168.4.30:3001/api/push/{tok}?status=up&msg={msg}&ping='
+TOKEN_FILE = '/root/.creds/kuma-frigate-detection.token'
+STATE = os.environ.get('FRIGATE_WATCH_STATE', '/var/lib/lab-frigate-watch/state.json')
+STALL_S, COOLDOWN_S = 300, 1800
+RECREATE = ['pct', 'exec', '204', '--', 'sh', '-c',
+            'cd /srv/frigate && docker compose up -d --no-deps --force-recreate frigate']
+dry = '--dry-run' in sys.argv
+
+
+def log(m):
+    print(time.strftime('%FT%T ') + m, flush=True)
+
+
+def load():
+    try:
+        return json.load(open(STATE))
+    except (OSError, ValueError):
+        return {}
+
+
+def save(st):
+    if dry:
+        return
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    json.dump(st, open(STATE + '.tmp', 'w'), indent=1)
+    os.replace(STATE + '.tmp', STATE)
+
+
+def stats():
+    with urllib.request.urlopen(STATS, timeout=15) as r:
+        return json.load(r)['cameras']
+
+
+def push(msg):
+    if dry:
+        return
+    tok = open(TOKEN_FILE).read().strip()
+    try:
+        urllib.request.urlopen(PUSH.format(tok=tok, msg=urllib.request.quote(msg)), timeout=10).read()
+    except Exception as e:
+        log(f'kuma push failed: {str(e)[:100]}')
+
+
+def page(title, body):
+    log(f'page: {title}')
+    if not dry:
+        subprocess.run(['/usr/local/sbin/lab-notify', '--level', 'critical', title], input=body, text=True, timeout=120)
+
+
+now = time.time()
+st = load()
+if '--status' in sys.argv:
+    print(json.dumps(st, indent=1))
+    sys.exit(0)
+try:
+    cams = stats()
+except Exception as e:
+    # Frigate API not answering: no ping, Kuma flags it; the Frigate http monitor (2) covers the container.
+    log(f'stats failed: {str(e)[:100]}')
+    st['last_error'] = int(now)
+    save(st)
+    sys.exit(0)
+
+has_frames = all(v.get('camera_fps', 0) > 0 for v in cams.values())
+slow = sorted(c for c, v in cams.items() if v.get('process_fps', 0) < 1)
+stalled = bool(cams) and has_frames and len(slow) == len(cams)
+summary = ', '.join(f'{c} {v.get("process_fps", 0):.1f}' for c, v in cams.items())
+
+if not stalled:
+    if st.get('stalled_since'):
+        log(f'recovered after {int((now - st["stalled_since"]) / 60)} min')
+    st.pop('stalled_since', None)
+    st.pop('paged', None)
+    st['last_ok'] = int(now)
+    save(st)
+    # partial trouble (some cams slow, or a camera with no frames) is reported in the push message, still up
+    note = f'ok ({len(cams) - len(slow)}/{len(cams)} cams detecting)'
+    push(note)
+    if dry:
+        log(f'healthy: {note}; {summary}')
+    sys.exit(0)
+
+since = st.setdefault('stalled_since', int(now))
+age = now - since
+last_re = st.get('last_recreate', 0)
+log(f'stalled {int(age)} s: {summary}')
+if age >= STALL_S and now - last_re >= COOLDOWN_S:
+    log('recreating frigate' + (' (dry run)' if dry else ''))
+    if not dry:
+        r = subprocess.run(RECREATE, capture_output=True, text=True, timeout=300)
+        log(f'recreate rc {r.returncode}: {(r.stderr or r.stdout)[-200:]}')
+        st['last_recreate'] = int(now)
+        st.setdefault('recreates', []).append(int(now))
+        st['recreates'] = st['recreates'][-20:]
+elif age >= STALL_S and now - last_re < COOLDOWN_S and not st.get('paged'):
+    # stalled again (5 min) within 30 min of a recreate: the self-heal did not hold
+    page('Frigate detection still stalled after self-heal',
+         f'All {len(cams)} cameras have frames but are not processing ({summary}).\n'
+         f'Stalled since {time.strftime("%H:%M", time.localtime(since))}; recreated at '
+         f'{time.strftime("%H:%M", time.localtime(last_re))} and it did not recover. Check CT204 and host memory (CT203).')
+    st['paged'] = int(now)
+save(st)

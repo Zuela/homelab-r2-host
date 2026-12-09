@@ -1,0 +1,2 @@
+# Frigate detection self-heal + Kuma push "Frigate detection" (monitor 33). Dan approved 2026-12-09 (Matrix routing review step 3).
+* * * * * root /usr/local/sbin/lab-frigate-watch >> /var/log/lab-frigate-watch.log 2>&1

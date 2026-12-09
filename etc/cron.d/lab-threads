@@ -1,1 +1,2 @@
-*/10 * * * * root /usr/local/sbin/lab-threads --notify >/dev/null 2>&1
+# 2026-12-09: --notify removed (Dan: drop all Claude thread alerts from Matrix)
+*/10 * * * * root /usr/local/sbin/lab-threads >/dev/null 2>&1

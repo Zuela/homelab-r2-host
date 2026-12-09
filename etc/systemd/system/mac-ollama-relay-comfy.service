@@ -1,0 +1,13 @@
+[Unit]
+Description=Relay CT 203 (ComfyUI, LongForge film planner) to the Mac Ollama over Tailscale (2026-12-09)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+# Only CT 203 (192.168.4.41) may connect. socat takes one range per listener, so CT 218 keeps its own unit on :11435.
+ExecStart=/usr/bin/socat TCP-LISTEN:11436,bind=192.168.5.11,fork,reuseaddr,range=192.168.4.41/32 TCP:100.97.81.72:11434
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

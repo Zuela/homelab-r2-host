@@ -4,7 +4,9 @@ Keeps ntfy working as it was. Remembers the last message, so a Matrix outage del
 Kuma DOWN and healthcheck FAIL push with a mention, recoveries and WARN-only are silent m.notice.
 2026-12-07 (Dan): the home-activity topic (Home Assistant doors and locks) goes to its own "Home activity" room:
 priority default or higher is m.text (pushes if Dan's room setting allows), low and min are m.notice.
-2026-12-09 (Dan): silent notices go to #homelab-log; Kuma Up edits the Down message instead of a new post; flaps edit one message."""
+2026-12-09 (Dan): silent notices go to #homelab-log; Kuma Up edits the Down message instead of a new post; flaps edit one message.
+2026-12-09 (Dan): door snapshots. A home-activity message with an ntfy attachment URL on Frigate (CT204) gets that
+image (snapshot or preview GIF) uploaded to Matrix and shown inline in the same message."""
 import json, os, sys, time, urllib.request
 sys.path[:0] = ['/usr/local/sbin', '/usr/local/lib/andr', '/usr/local/lib/lab-notify']
 from matrix_client_simple import MatrixClient
@@ -17,6 +19,29 @@ _ROOMS = json.load(open('/root/.creds/matrix-namespace-rooms.json'))
 ROOM, HOME_ROOM = _ROOMS['homelab_alerts_room_id'], _ROOMS['home_activity_room_id']
 LOG_ROOM = _ROOMS.get('homelab_log_room_id', ROOM)
 os.makedirs(os.path.dirname(STATE), exist_ok=True)
+
+
+ATTACH_HOSTS = ('http://192.168.4.31:5000/',)  # Frigate API, LAN only
+
+
+def inline_image(c, e):
+    """Return <img> HTML for an allowed ntfy attachment URL, or ''. Never raises."""
+    url = ((e.get('attachment') or {}).get('url') or '')
+    if e.get('topic') != 'home-activity' or not url.startswith(ATTACH_HOSTS):
+        return ''
+    import tempfile, pathlib
+    try:
+        with urllib.request.urlopen(url, timeout=20) as r:
+            ctype = r.headers.get('Content-Type', 'image/jpeg').split(';')[0]
+            data = r.read(8_000_000)
+        suffix = '.gif' if 'gif' in ctype else '.jpg'
+        with tempfile.NamedTemporaryFile(suffix=suffix) as f:
+            f.write(data); f.flush()
+            mxc = c.upload_media(pathlib.Path(f.name), content_type=ctype)
+        return f'<br><img src="{mxc}" alt="snapshot" height="320">'
+    except Exception as err:
+        print(f'attachment skipped: {str(err)[:120]}', flush=True)
+        return ''
 
 
 def deliver(e):
@@ -49,6 +74,10 @@ def deliver(e):
         try:
             c = MatrixClient()
             c.ensure_token()
+            if 'img_html' not in d:
+                d['img_html'] = inline_image(c, e)
+                if d['img_html']:
+                    html = (html or text.replace('\n', '<br>')) + d['img_html']
             ed = d.get('edit')
             if ed and ed.get('event_id'):
                 try:

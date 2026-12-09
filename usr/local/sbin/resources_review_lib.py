@@ -440,12 +440,35 @@ def notify_matrix_with_images(entry: dict, room_id: str | None = None) -> dict:
         event_id = resp.get("event_id")
         thread_eid_return = None
     body_md = (entry.get("body_md") or "").strip()
-    if event_id and body_md:
+    # 2026-12-09 (Dan, Matrix routing step 8): screenshots go inline in the card's silent
+    # thread notice (<img src="mxc://...">) instead of separate m.image events, which push.
+    uploaded = []
+    errors = []
+    if prev_parent_eid:
+        imgs = []  # in-place update: the thread already has its images
+    for img in imgs:
         try:
-            if prev_thread_eid:
+            mxc = _matrix_send_with_retry(lambda: client.upload_media(img))
+            uploaded.append({"file": img.name, "mxc": mxc})
+        except Exception as e:
+            errors.append({"file": img.name, "error": str(e)[:200]})
+    if event_id and (body_md or uploaded):
+        import html as _html
+        img_html = "".join(
+            f'<p><img src="{u["mxc"]}" alt="{_html.escape(u["file"])}" height="320"></p>' for u in uploaded)
+        img_plain = ("\n\nScreenshots: " + ", ".join(u["file"] for u in uploaded)) if uploaded else ""
+        if errors:
+            img_plain += f"\n({len(errors)} screenshot(s) failed to upload)"
+        text = (body_md + img_plain).strip()
+        html_out = body_html
+        if uploaded:
+            base = body_html or _html.escape(body_md).replace("\n", "<br>")
+            html_out = (base + img_html) if base else img_html
+        try:
+            if prev_thread_eid and body_md:
                 _matrix_send_with_retry(lambda: client.edit_text(room, prev_thread_eid, body_md, html=body_html, thread_root=event_id))
             else:
-                resp2 = _matrix_send_with_retry(lambda: client.send_text(room, body_md, html=body_html, thread_root=event_id, msgtype="m.notice"))
+                resp2 = _matrix_send_with_retry(lambda: client.send_text(room, text, html=html_out, thread_root=event_id, msgtype="m.notice"))
                 thread_eid_return = resp2.get("event_id")
         except Exception as e:
             print(f"warn: thread body send/edit failed: {e}")
@@ -459,41 +482,6 @@ def notify_matrix_with_images(entry: dict, room_id: str | None = None) -> dict:
                 _matrix_send_with_retry(lambda: client.send_reaction(room, event_id, key), retries=1)
             except Exception:
                 pass
-    uploaded = []
-    errors = []
-    if prev_parent_eid:
-        imgs = []  # in-place update: the thread already has its images
-    for img in imgs:
-        try:
-            ir = client.send_image(room, img, caption=img.name, thread_root=event_id)
-            uploaded.append({"file": img.name, "event_id": ir.get("event_id")})
-            time.sleep(0.35)  # stay under Matrix rate limits
-        except Exception as e:
-            err = str(e)
-            # one retry on 429
-            if "429" in err or "M_LIMIT_EXCEEDED" in err:
-                import re as _re
-                m = _re.search(r"retry_after_ms[\"\s:]+(\d+)", err)
-                wait_ms = int(m.group(1)) if m else 2000
-                time.sleep(min(10, wait_ms / 1000.0 + 0.25))
-                try:
-                    ir = client.send_image(room, img, caption=img.name, thread_root=event_id)
-                    uploaded.append({"file": img.name, "event_id": ir.get("event_id"), "retried": True})
-                    time.sleep(0.5)
-                    continue
-                except Exception as e2:
-                    errors.append({"file": img.name, "error": str(e2)[:200]})
-                    continue
-            errors.append({"file": img.name, "error": err[:200]})
-    if uploaded or errors:
-        # short footer in thread
-        try:
-            lines = [f"thread images for `{entry.get('id')}`: {len(uploaded)} ok"]
-            if errors:
-                lines.append(f"{len(errors)} failed")
-            client.send_text(room, "\n".join(lines), thread_root=event_id, msgtype="m.notice")
-        except Exception:
-            pass
     return {"ok": True, "event_id": event_id, "room_id": room, "images": uploaded, "image_errors": errors}
 
 

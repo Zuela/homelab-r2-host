@@ -7,7 +7,8 @@ needs_dan is true; otherwise it is a silent m.notice.
   lab-briefing-digest           send (cron 09:00, /etc/cron.d/lab-briefing-digest)
   lab-briefing-digest --print   print the JSON, send nothing
 
-Sections: ongoing issues with a day count (lab-notify repeats, Kuma monitors down, open doc drift),
+2026-12-09 rebuild (see the comment above the output block): about 5 lines, only what is down or needs a decision.
+Old sections: ongoing issues with a day count (lab-notify repeats, Kuma monitors down, open doc drift),
 what fired since the last briefing (alerts held overnight or as repeats, and recoveries), resource cards
 waiting, weekly reports posted since the last briefing, idle Claude threads to close (lab-threads 'cold').
 Read-only apart from the HTTP POST. Secret: /root/.creds/n8n-update-report.secret (same header as update-report).
@@ -86,28 +87,47 @@ def idle_threads():
             for s in d.get('sessions', []) if s.get('live') and 'cold' in (s.get('flags') or [])]
 
 
-ong = safe(ongoing, []) + safe(kuma_down, [])
+def frigate():
+    st = json.load(open('/var/lib/lab-frigate-watch/state.json'))
+    if st.get('stalled_since'):
+        return [f'Frigate detection stalled since {hm(st["stalled_since"])} (self-heal: '
+                + ('recreated ' + hm(st['last_recreate']) if st.get('last_recreate', 0) >= st['stalled_since'] else 'waiting') + ')']
+    heals = [t for t in st.get('recreates', []) if t >= since]
+    return [f'Frigate self-heal recreated it {len(heals)}x since yesterday ({", ".join(hm(t) for t in heals)}); detecting now'] if heals else []
+
+
+# 2026-12-09 rebuild (Dan, Matrix routing review step 6): about 5 lines. Status lists only what is down (grouped),
+# Frigate from detection, not the container. No Up or Recovered list, no Claude-thread lines.
+# Ongoing items older than 3 days leave the daily list and come back as one decision line on Mondays.
+down = safe(kuma_down, []) + safe(frigate, [])
+ong_all = [x for x in safe(ongoing, []) if 'Uptime-Kuma' not in x and not x.startswith('Claude threads')]
+day_n = lambda x: int(ap.re.search(r'day (\d+)', x).group(1)) if ap.re.search(r'day (\d+)', x) else 1
+ong = [x for x in ong_all if day_n(x) <= 3]
+stale = [x for x in ong_all if day_n(x) > 3]
+monday = time.localtime(now).tm_wday == 0
 dr = safe(drift, [])
 held, rec, weekly = safe(fired, ([], [], []))
+held = [x for x in held if 'Claude threads' not in x]
 n_cards = safe(cards, 0)
-idle = safe(idle_threads, [])
 
 lines = []
+lines.append('Down now: ' + '; '.join(down) if down else 'Nothing down.')
 if held:
-    lines += ['Held overnight (quiet hours):'] + [f'  • {x}' for x in held]
-if ong:
-    lines += ['Ongoing:'] + [f'  • {x}' for x in ong]
+    groups = {}
+    for x in held:
+        t = ap.re.sub(r'^\w{3} \d\d:\d\d ', '', x).split(':')[0]
+        groups[t] = groups.get(t, 0) + 1
+    lines.append('Held overnight: ' + '; '.join(f'{t}' + (f' ({n}x)' if n > 1 else '') for t, n in groups.items()))
+lines += [f'Ongoing: {x}' for x in ong]
+if stale and monday:
+    lines += [f'Decide (fix, accept, or mute until a date): {x}' for x in stale]
 if dr:
-    lines += ['Doc drift open:'] + [f'  • {x}' for x in dr]
-if rec:
-    lines += ['Recovered since yesterday:'] + [f'  • {x}' for x in rec[-8:]]
+    lines.append(f'Doc drift: {len(dr)} open, e.g. {dr[0][:120]}')
 if n_cards:
     lines.append(f'{n_cards} resource card(s) waiting in #resources-review.')
 if weekly:
-    lines += [f'  • {x}' for x in weekly]
-if idle:
-    lines += ['Idle Claude threads to close:'] + [f'  • {x}' for x in idle]
-needs = bool(held or dr or idle or n_cards)
+    lines.append(f'{len(weekly)} weekly report(s) posted, see #homelab-log.')
+needs = bool(down or held or ong or dr or (stale and monday))
 out = {'generated': datetime.datetime.now(datetime.timezone.utc).strftime('%FT%TZ'), 'needs_dan': needs, 'lines': lines}
 if '--print' in sys.argv:
     print(json.dumps(out, indent=1, ensure_ascii=False))

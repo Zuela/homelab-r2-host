@@ -5,7 +5,8 @@ Joins the room if it has been invited. Falls back to ntfy if Matrix fails, so an
 so lab-fix-matrixd runs that allow-listed action when Dan reacts. Every Matrix alert is recorded so thread questions get context.
 --level urgent|critical|normal|digest (2026-12-07, Dan): see /usr/local/lib/lab-notify/alert_policy.py. Without it the title rules
 decide; unknown titles are urgent. urgent = m.text mentioning Dan (pushes), normal = m.notice (silent), digest = 09:00 briefing only.
-Repeats within 26 h and non-critical alerts in quiet hours (22:00 to 07:00) are posted silently. --dry-run prints the decision only."""
+Repeats within 26 h and non-critical alerts in quiet hours (22:00 to 07:00) are posted silently. --dry-run prints the decision only.
+2026-12-09 (Dan): silent notices go to #homelab-log (homelab_log_room_id), except --fix offers, which need reactions in #homelab-alerts."""
 import json, subprocess, sys, time
 from html import escape
 sys.path[:0] = ['/usr/local/sbin', '/usr/local/lib/andr', '/usr/local/lib/lab-fix', '/usr/local/lib/lab-notify']
@@ -48,7 +49,10 @@ if action:
              f'<p><strong>Fix <code>{escape(action)}</code></strong>: {escape(lab_fix.ACTIONS[action]["what"])} '
              f'React 👍 to run it, 👎 to skip (until {until}). Ask questions in this thread.{escape(paused)}</p>')
 try:
-    room = json.load(open('/root/.creds/matrix-namespace-rooms.json'))['homelab_alerts_room_id']
+    rooms = json.load(open('/root/.creds/matrix-namespace-rooms.json'))
+    room = rooms['homelab_alerts_room_id']
+    if decision.get('room') == 'log' and not action:
+        room = rooms.get('homelab_log_room_id', room)
     c = MatrixClient()
     c.ensure_token()
     try:

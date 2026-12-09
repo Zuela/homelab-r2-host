@@ -6,7 +6,9 @@ Kuma DOWN and healthcheck FAIL push with a mention, recoveries and WARN-only are
 priority default or higher is m.text (pushes if Dan's room setting allows), low and min are m.notice.
 2026-12-09 (Dan): silent notices go to #homelab-log; Kuma Up edits the Down message instead of a new post; flaps edit one message.
 2026-12-09 (Dan): door snapshots. A home-activity message with an ntfy attachment URL on Frigate (CT204) gets that
-image (snapshot or preview GIF) uploaded to Matrix and shown inline in the same message."""
+image (snapshot or preview GIF) uploaded to Matrix and shown inline in the same message.
+2026-12-09 (Dan): the inline <img> carries width and height with area <= 256x256, so FluffyChat loads the full GIF
+(animated) instead of a server thumbnail (a still PNG of the first frame)."""
 import json, os, sys, time, urllib.request
 sys.path[:0] = ['/usr/local/sbin', '/usr/local/lib/andr', '/usr/local/lib/lab-notify']
 from matrix_client_simple import MatrixClient
@@ -24,6 +26,22 @@ os.makedirs(os.path.dirname(STATE), exist_ok=True)
 ATTACH_HOSTS = ('http://192.168.4.31:5000/',)  # Frigate API, LAN only
 
 
+def _img_size(data):
+    """(width, height) of a GIF or JPEG from its bytes, or (0, 0)."""
+    try:
+        if data[:3] == b'GIF':
+            return int.from_bytes(data[6:8], 'little'), int.from_bytes(data[8:10], 'little')
+        i = 2
+        while data[:2] == b'\xff\xd8' and i < len(data) - 9:
+            seg, ln = data[i + 1], int.from_bytes(data[i + 2:i + 4], 'big')
+            if seg in (0xC0, 0xC1, 0xC2):
+                return int.from_bytes(data[i + 7:i + 9], 'big'), int.from_bytes(data[i + 5:i + 7], 'big')
+            i += 2 + ln
+    except Exception:
+        pass
+    return 0, 0
+
+
 def inline_image(c, e):
     """Return <img> HTML for an allowed ntfy attachment URL, or ''. Never raises."""
     url = ((e.get('attachment') or {}).get('url') or '')
@@ -38,7 +56,13 @@ def inline_image(c, e):
         with tempfile.NamedTemporaryFile(suffix=suffix) as f:
             f.write(data); f.flush()
             mxc = c.upload_media(pathlib.Path(f.name), content_type=ctype)
-        return f'<br><img src="{mxc}" alt="snapshot" height="320">'
+        w, h = _img_size(data)
+        if w and h:  # FluffyChat downloads the full file (and so animates a GIF) only when width*height <= 256*256
+            k = min(1.0, (65536 / (w * h)) ** 0.5)
+            w, h = int(w * k), int(h * k)
+        else:
+            w, h = 320, 180
+        return f'<br><img src="{mxc}" alt="snapshot" width="{w}" height="{h}">'
     except Exception as err:
         print(f'attachment skipped: {str(err)[:120]}', flush=True)
         return ''

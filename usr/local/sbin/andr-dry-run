@@ -26,13 +26,15 @@ bad=$(pct exec 221 -- bash -c "B=http://127.0.0.1:8094; J=\$(mktemp); curl -s -o
 [ -z "$bad" ] || { echo "FAILED pages: $bad" >&2; exit 6; }
 U="${S%.sh}_undo.sh"
 if [ -f "$U" ]; then
-  rb=$(grep -o '/ad/db/rollback/[0-9a-z_]*_down.sql' "$U" | head -1)
+  rb=$(grep -o '/ad/db/rollback/[0-9a-z_]*_down.sql' "$U" | head -1 || true)
   st=$(grep -o 'STAGE=/root/stage-0067/dry-[a-z0-9-]*' "$S" | cut -d= -f2)
+  if [ -z "$rb" ]; then echo "6 undo restores the app image only (no database step), nothing to rehearse"; else
   echo "6 undo SQL $rb"
   pct exec 221 -- bash -c "docker exec -i andr-review-pg psql -U postgres -d $DB -v ON_ERROR_STOP=1 -q < $st$rb"
   lvl2=$(pct exec 221 -- docker exec andr-review-pg psql -U postgres -d $DB -At -c "select max(filename) from meta.schema_migration")
   echo "   database back at $lvl2 (before this release: $lvl1)"
   [ "$lvl2" = "$lvl1" ] || { echo "FAILED: undo left the database at $lvl2" >&2; exit 7; }
+  fi
 fi
 pct exec 221 -- docker rm -f andr-review-app-dry >/dev/null 2>&1 || true
 echo "dry run passed (copy started at $lvl0)"

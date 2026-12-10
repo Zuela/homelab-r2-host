@@ -91,7 +91,35 @@ def _visit_line(e):
     if 'camera' in tags:  # '[person] front door (Door), 7 s, 5:15 PM' -> 'Person on front door (Door), 7 s'
         msg = (e.get('message') or '').replace('[person] ', '')
         title = 'Person on ' + ', '.join(msg.split(', ')[:-1] or [msg])
+    low = title.lower()  # Dan 2026-12-10: area emoji after the event emoji
+    icon += ('\U0001F3E0' if 'parlor' in low else '') + ('\U0001F338' if 'garden' in low else '')
     return f'{t}  {icon} {title}', f'{escape(t)} &nbsp;{icon} {escape(title)}'
+
+
+HA_URL = 'http://192.168.4.20:8123'
+AREAS = (('\U0001F3E0 Parlor', 'exterior door', 'binary_sensor.parlor_exterior_parlor_door_contact', 'lock.parlor_parlor'),
+         ('\U0001F338 Garden', 'interior door', 'binary_sensor.garden_interior_garden_door_contact', 'lock.garden_garden'))
+
+
+def _area_summary():
+    """Wrap-up lines from Home Assistant now: green when the door is closed and locked, red otherwise. [] if HA is unreachable."""
+    try:
+        tok = open('/root/.creds/ha-token').read().strip().split('=', 1)[-1]
+        def st(eid):
+            req = urllib.request.Request(f'{HA_URL}/api/states/{eid}', headers={'Authorization': f'Bearer {tok}'})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.load(r)['state']
+        out = []
+        for name, door, contact, lock in AREAS:
+            c, l = st(contact), st(lock)
+            ok = c == 'off' and l == 'locked'
+            bad = [x for x in (('open' if c == 'on' else (None if c == 'off' else f'door {c}')),
+                               (None if l == 'locked' else l)) if x]
+            out.append(f'{name}: ' + ('\U0001F7E2 ' + door + ' closed and locked' if ok else '\U0001F534 ' + door + ' ' + ', '.join(bad)))
+        return out
+    except Exception as err:
+        print(f'area summary skipped: {str(err)[:120]}', flush=True)
+        return []
 
 
 def deliver_home_quiet(e):
@@ -108,7 +136,8 @@ def deliver_home_quiet(e):
             c.ensure_token()
             if 'img' not in e:
                 e['img'] = inline_image(c, e)
-            line_html = html + e['img']
+            # the GIF goes in its own notice below the log: inside an edited message FluffyChat shows it static (Dan 2026-12-10)
+            line_html = html + (' <em>(clip below)</em>' if e['img'] else '')
             fresh = not v.get('event_id') or now - v.get('last', 0) > VISIT_GAP or len(v.get('lines', [])) >= VISIT_MAX_LINES
             v = {'started': now, 'lines': [], 'html': []} if fresh else json.loads(json.dumps(v))
             v['lines'].append(text)
@@ -116,14 +145,21 @@ def deliver_home_quiet(e):
             v['last'] = now
             n = len(v['lines'])
             head = f'Home activity, {v["lines"][0].split("  ")[0]}' + (f' ({n} events)' if n > 1 else '')
-            body = head + '\n' + '\n'.join(v['lines'])
-            body_html = f'<p><strong>{head}</strong></p>' + '<br>'.join(v['html'])
+            wrap = _area_summary()
+            body = head + '\n' + '\n'.join(v['lines']) + ('\n\n' + '\n'.join(wrap) if wrap else '')
+            body_html = (f'<p><strong>{head}</strong></p>' + '<br>'.join(v['html'])
+                         + ('<p>' + '<br>'.join(wrap) + '</p>' if wrap else ''))
             if fresh:
                 r = c.send_text(HOME_ROOM, body, html=body_html, msgtype='m.notice')
                 v['event_id'] = r.get('event_id')
             else:
                 c.edit_text(HOME_ROOM, v['event_id'], body, html=body_html, msgtype='m.notice')
             open(VISIT, 'w').write(json.dumps(v))
+            if e['img']:
+                try:
+                    c.send_text(HOME_ROOM, text, html=html + e['img'], msgtype='m.notice')
+                except Exception as err:
+                    print(f'clip notice failed: {str(err)[:120]}', flush=True)
             print(f'level home-low room home visit {"new" if fresh else "edit"} lines {n}', flush=True)
             return
         except Exception as err:

@@ -8,7 +8,10 @@ priority default or higher is m.text (pushes if Dan's room setting allows), low 
 2026-12-09 (Dan): door snapshots. A home-activity message with an ntfy attachment URL on Frigate (CT204) gets that
 image (snapshot or preview GIF) uploaded to Matrix and shown inline in the same message.
 2026-12-09 (Dan): the inline <img> carries width and height with area <= 256x256, so FluffyChat loads the full GIF
-(animated) instead of a server thumbnail (a still PNG of the first frame)."""
+(animated) instead of a server thumbnail (a still PNG of the first frame).
+2026-12-10 (Dan: "matrix records a bit easier to see what's happened w/o push"): quiet (low) home-activity events are
+grouped into one silent message per burst of activity (next event within 5 min), one short timed line each, edited in
+place as events arrive. Real alerts (default/urgent priority) still post on their own."""
 import json, os, sys, time, urllib.request
 sys.path[:0] = ['/usr/local/sbin', '/usr/local/lib/andr', '/usr/local/lib/lab-notify']
 from matrix_client_simple import MatrixClient
@@ -68,7 +71,73 @@ def inline_image(c, e):
         return ''
 
 
+VISIT = '/var/lib/ntfy-to-matrix/home_visit.json'
+VISIT_GAP, VISIT_MAX_LINES = 300, 30
+ICONS = {'contact': '\U0001F6AA', 'camera': '\U0001F4F7'}
+
+
+def _visit_line(e):
+    """(text, html) for one quiet home-activity event: '5:15 PM  <icon> <title>'."""
+    from html import escape
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    tags = e.get('tags') or []
+    title = (e.get('title') or e.get('message') or '').strip()
+    t = datetime.fromtimestamp(e.get('time') or time.time(), ZoneInfo('America/New_York')).strftime('%-I:%M %p')
+    if 'lock' in tags:
+        icon = '\U0001F512' if title.endswith('locked') and not title.endswith('unlocked') else '\U0001F513'
+    else:
+        icon = next((ICONS[x] for x in tags if x in ICONS), '\u2022')
+    if 'camera' in tags:  # '[person] front door (Door), 7 s, 5:15 PM' -> 'Person on front door (Door), 7 s'
+        msg = (e.get('message') or '').replace('[person] ', '')
+        title = 'Person on ' + ', '.join(msg.split(', ')[:-1] or [msg])
+    return f'{t}  {icon} {title}', f'{escape(t)} &nbsp;{icon} {escape(title)}'
+
+
+def deliver_home_quiet(e):
+    """Append a quiet home-activity event to the current visit message (edit), or start a new one."""
+    text, html = _visit_line(e)
+    now = e.get('time') or time.time()
+    try:
+        v = json.load(open(VISIT))
+    except Exception:
+        v = {}
+    while True:
+        try:
+            c = MatrixClient()
+            c.ensure_token()
+            if 'img' not in e:
+                e['img'] = inline_image(c, e)
+            line_html = html + e['img']
+            fresh = not v.get('event_id') or now - v.get('last', 0) > VISIT_GAP or len(v.get('lines', [])) >= VISIT_MAX_LINES
+            v = {'started': now, 'lines': [], 'html': []} if fresh else json.loads(json.dumps(v))
+            v['lines'].append(text)
+            v['html'].append(line_html)
+            v['last'] = now
+            n = len(v['lines'])
+            head = f'Home activity, {v["lines"][0].split("  ")[0]}' + (f' ({n} events)' if n > 1 else '')
+            body = head + '\n' + '\n'.join(v['lines'])
+            body_html = f'<p><strong>{head}</strong></p>' + '<br>'.join(v['html'])
+            if fresh:
+                r = c.send_text(HOME_ROOM, body, html=body_html, msgtype='m.notice')
+                v['event_id'] = r.get('event_id')
+            else:
+                c.edit_text(HOME_ROOM, v['event_id'], body, html=body_html, msgtype='m.notice')
+            open(VISIT, 'w').write(json.dumps(v))
+            print(f'level home-low room home visit {"new" if fresh else "edit"} lines {n}', flush=True)
+            return
+        except Exception as err:
+            print(f'matrix send failed, retrying: {str(err)[:120]}', flush=True)
+            try:
+                v = json.load(open(VISIT))  # back to the last delivered state
+            except Exception:
+                v = {}
+            time.sleep(60)
+
+
 def deliver(e):
+    if e.get('topic') == 'home-activity' and (e.get('priority') or 3) <= 2:
+        return deliver_home_quiet(e)
     text = '\n'.join(x for x in (e.get('title'), e.get('message', '')) if x)
     html = render(e.get('title') or '', e.get('message', ''))
     lv = [t[6:] for t in (e.get('tags') or []) if t.startswith('level-')]

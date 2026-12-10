@@ -208,17 +208,18 @@ class MatrixClient:
             content["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread_root}
         return self._send_event(room_id, content)
 
-    def edit_text(self, room_id: str, event_id: str, text: str, *, html: str | None = None, thread_root: str | None = None) -> dict:
+    def edit_text(self, room_id: str, event_id: str, text: str, *, html: str | None = None, thread_root: str | None = None,
+                  msgtype: str = "m.text") -> dict:
         """Send an m.replace edit that updates event_id in place.
         Sets m.new_content to the new body, m.relates_to.rel_type=m.replace.
         Optionally preserve the thread anchor so edits stay in their thread."""
-        new_content = {"msgtype": "m.text", "body": text}
+        new_content = {"msgtype": msgtype, "body": text}  # msgtype m.notice keeps an edited notice silent (2026-12-10)
         if html is not None:
             new_content["format"] = "org.matrix.custom.html"
             new_content["formatted_body"] = html
         content = {
             "body": "* edit *",
-            "msgtype": "m.text",
+            "msgtype": msgtype,
             "m.new_content": new_content,
             "m.relates_to": {"rel_type": "m.replace", "event_id": event_id},
         }

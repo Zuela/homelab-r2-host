@@ -192,7 +192,8 @@ def deliver_home_quiet(e):
             wrap = _area_summary()
             body = head + '\n' + '\n'.join(v['lines']) + ('\n\n' + '\n'.join(wrap) if wrap else '')
             body_html = (f'<p><strong>{head}</strong></p>' + '<br>'.join(v['html'])
-                         + ('<p>' + '<br>'.join(wrap) + '</p>' if wrap else ''))
+                         # Element X drops the <p> margin after <br> lines, so an explicit blank line (Dan 2026-12-11)
+                         + ('<br><br>' + '<br>'.join(wrap) if wrap else ''))
             if fresh:
                 r = c.send_text(HOME_ROOM, body, html=body_html, msgtype='m.notice')
                 v['event_id'] = r.get('event_id')

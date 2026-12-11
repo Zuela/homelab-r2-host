@@ -90,6 +90,31 @@ def send_clip(c, room, text, html, e):
     return c.send_text(room, text, html=html + e['img'], msgtype='m.notice')
 
 
+GALLERY_FLAG = '/var/lib/ntfy-to-matrix/gif_gallery'  # 2026-12-11 (Dan, Element X only): one gallery per visit
+
+
+def _gallery_item(e, text):
+    m = e['_img_meta']
+    info = {'mimetype': m['ctype'], 'size': m['size'], 'w': m['w'], 'h': m['h'],
+            'thumbnail_url': m['mxc'], 'thumbnail_info': {'mimetype': m['ctype'], 'size': m['size'], 'w': m['w'], 'h': m['h']}}
+    return {'itemtype': 'm.image', 'body': text.split('\n')[0][:200], 'filename': m['name'], 'url': m['mxc'], 'info': info}
+
+
+def send_gallery(c, room, v, fresh, e, text):
+    """Post or extend this visit's clip gallery (MSC4274 dm.filament.gallery): first clip sends, later ones edit it."""
+    if fresh or not v.get('gallery_id'):
+        v['gallery'] = []
+        v.pop('gallery_id', None)
+    v['gallery'].append(_gallery_item(e, text))
+    n = len(v['gallery'])
+    content = {'msgtype': 'dm.filament.gallery', 'body': f'Door clips ({n})', 'itemtypes': v['gallery']}
+    if v.get('gallery_id'):
+        c._send_event(room, {**content, 'body': '* ' + content['body'], 'm.new_content': content,
+                             'm.relates_to': {'rel_type': 'm.replace', 'event_id': v['gallery_id']}})
+    else:
+        v['gallery_id'] = c._send_event(room, content).get('event_id')
+
+
 VISIT = '/var/lib/ntfy-to-matrix/home_visit.json'
 VISIT_GAP, VISIT_MAX_LINES = 300, 30
 ICONS = {'contact': '\U0001F6AA', 'camera': '\U0001F4F7'}
@@ -173,6 +198,12 @@ def deliver_home_quiet(e):
                 v['event_id'] = r.get('event_id')
             else:
                 c.edit_text(HOME_ROOM, v['event_id'], body, html=body_html, msgtype='m.notice')
+            if e['img'] and e.get('_img_meta') and os.path.exists(GALLERY_FLAG):
+                try:
+                    send_gallery(c, HOME_ROOM, v, fresh, e, text)
+                except Exception as err:
+                    print(f'clip gallery failed: {str(err)[:120]}', flush=True)
+                e['img'] = ''
             open(VISIT, 'w').write(json.dumps(v))
             if e['img']:
                 try:

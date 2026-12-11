@@ -65,10 +65,29 @@ def inline_image(c, e):
             w, h = int(w * k), int(h * k)
         else:
             w, h = 320, 180
+        e['_img_meta'] = dict(mxc=mxc, w=w, h=h, ctype=ctype, size=len(data), name='clip' + suffix)
         return f'<br><img src="{mxc}" alt="snapshot" width="{w}" height="{h}">'
     except Exception as err:
         print(f'attachment skipped: {str(err)[:120]}', flush=True)
         return ''
+
+
+# 2026-12-11: Element X does not render <img> inside formatted_body, so the clip can go as a real m.image event
+# (thumbnail_url = the GIF itself, so clients show it animated instead of a static server thumbnail).
+# m.image is not m.notice, so it pushes unless the room is set to mentions-only. Off until Dan picks it:
+# touch /var/lib/ntfy-to-matrix/gif_as_image to switch on, rm to switch back.
+IMAGE_FLAG = '/var/lib/ntfy-to-matrix/gif_as_image'
+
+
+def send_clip(c, room, text, html, e):
+    """Post the door clip: m.image when IMAGE_FLAG exists (Element X), else inline <img> notice (FluffyChat)."""
+    m = e.get('_img_meta')
+    if m and os.path.exists(IMAGE_FLAG):
+        info = {'mimetype': m['ctype'], 'size': m['size'], 'w': m['w'], 'h': m['h'],
+                'thumbnail_url': m['mxc'], 'thumbnail_info': {'mimetype': m['ctype'], 'size': m['size'], 'w': m['w'], 'h': m['h']}}
+        return c._send_event(room, {'msgtype': 'm.image', 'body': text.split('\n')[0][:200] or m['name'],
+                                    'filename': m['name'], 'url': m['mxc'], 'info': info})
+    return c.send_text(room, text, html=html + e['img'], msgtype='m.notice')
 
 
 VISIT = '/var/lib/ntfy-to-matrix/home_visit.json'
@@ -157,7 +176,7 @@ def deliver_home_quiet(e):
             open(VISIT, 'w').write(json.dumps(v))
             if e['img']:
                 try:
-                    c.send_text(HOME_ROOM, text, html=html + e['img'], msgtype='m.notice')
+                    send_clip(c, HOME_ROOM, text, html, e)
                 except Exception as err:
                     print(f'clip notice failed: {str(err)[:120]}', flush=True)
             print(f'level home-low room home visit {"new" if fresh else "edit"} lines {n}', flush=True)
@@ -205,7 +224,7 @@ def deliver(e):
             c.ensure_token()
             if 'img_html' not in d:
                 d['img_html'] = inline_image(c, e)
-                if d['img_html']:
+                if d['img_html'] and not (e.get('_img_meta') and os.path.exists(IMAGE_FLAG)):
                     html = (html or text.replace('\n', '<br>')) + d['img_html']
             ed = d.get('edit')
             if ed and ed.get('event_id'):
@@ -214,6 +233,12 @@ def deliver(e):
                 except Exception as err:
                     print(f'edit failed: {str(err)[:120]}', flush=True)
             r = c.send_text(room, text, html=html, msgtype=d['msgtype'], mentions=mentions)
+            if d['img_html'] and e.get('_img_meta') and os.path.exists(IMAGE_FLAG) and not d.get('clip_sent'):
+                try:
+                    send_clip(c, room, text, '', e)
+                    d['clip_sent'] = True
+                except Exception as err:
+                    print(f'clip image failed: {str(err)[:120]}', flush=True)
             try:
                 alert_policy.record_sent(d, r.get('event_id'), room)
             except Exception as err:
